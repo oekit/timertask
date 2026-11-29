@@ -2,12 +2,12 @@ package cron
 
 import (
 	"context"
-	"errors"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	pkgdistlock "github.com/oekit/pkg/distlock"
 	pkgerrors "github.com/oekit/pkg/errors"
 
 	"github.com/oekit/timertask/local"
@@ -19,7 +19,13 @@ import (
 //
 // 适配 redisx/distlock 时把 distlock.ErrLockNotAcquired 映射到本哨兵
 // （见 Mutex 的 godoc 适配示例）。
-var ErrLockNotAcquired = errors.New("cron: lock not acquired")
+//
+// 单源别名（2026-11-30 深挖审计，pkg#628 连带）：本哨兵与
+// pkg/distlock.ErrLockNotAcquired 语义同一（「非阻塞获取未拿到」），此前
+// 两套 errors.New 值（"cron: lock not acquired" vs "lock not acquired"）
+// 靠 godoc 映射示例维持一致——别名后 errors.Is 跨面直接成立，映射层退役。
+// 消费方全部走 errors.Is（grep 实证），文案变化无匹配面影响。
+var ErrLockNotAcquired = pkgdistlock.ErrLockNotAcquired
 
 // Mutex 是多实例执行互斥的最小契约（#159）：**可选依赖 distlock 的缝**——
 // 仓内不引 distlock/redisx 依赖（根模块 require 只允许 pkg），分布式锁
