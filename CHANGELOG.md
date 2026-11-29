@@ -1,3 +1,7 @@
+## [v0.5.14] — 2026-11-30
+
+- - refactor: internal/gosafe 实现体委托 pkg/gosafe 单源（pkg#628 消费方迁移）+ cron.ErrLockNotAcquired 改 pkg/distlock 哨兵别名（errors.Is 跨面直接成立，映射示例退役）；pkg 地板追平 v0.65.0（timertask#323/#324 载体，2026-11-30 深挖审计）。
+
 ## [v0.5.13] — 2026-11-23
 
 - build: 依赖地板对齐（矩阵地板波次）——新地板：github.com/oekit/pkg v0.60.0 。零行为变化；已发布产物的 go.mod 地板此前滞后于矩阵登记版本，本版把新地板焊进已发布产物。
