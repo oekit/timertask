@@ -1,9 +1,10 @@
 package local
 
 import (
-	"sync"
 	"time"
 
+	"github.com/oekit/pkg/timex"
+	"github.com/oekit/pkg/timex/clocktest"
 	"github.com/oekit/timertask"
 )
 
@@ -64,6 +65,12 @@ func (SystemClock) NewTimer(d time.Duration) Timer { return &systemTimer{t: time
 
 // FakeClock 是可手动推进的假时钟，用于确定性测试（不依赖 sleep）。
 //
+// 内部**组合 clocktest.FakeClock**（pkg/timex/clocktest——waiter/Advance/同步
+// 唤醒逻辑单源，测试债 foundation 收编第二拍 pkg#635）：本类型只保留
+// v0.5.x 的接口面（NewTimer 返回本包 Timer 接口），调度器与测试零改动。
+// 新代码可直接用 clocktest 全集（NewTicker/AdvanceAll/BlockUntil 经 clk 字段
+// 透传：fc.clk 虽未导出，本包测试可经 Advance/After/NewTimer 覆盖既有面）。
+//
 // 典型用法：
 //
 //	clock := local.NewFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
@@ -72,30 +79,16 @@ func (SystemClock) NewTimer(d time.Duration) Timer { return &systemTimer{t: time
 //	go sched.Start(ctx)
 //	clock.Advance(5 * time.Second) // 触发点到达，fn 被调用
 type FakeClock struct {
-	mu      sync.Mutex
-	now     time.Time
-	waiters []*fakeWaiter
-}
-
-// fakeWaiter 是一个待唤醒的等待者。
-type fakeWaiter struct {
-	deadline time.Time
-	ch       chan time.Time
-	// fired 由 c.mu 保护：该等待已触发过（Stop 对它返回 false）。
-	fired bool
+	clk *clocktest.FakeClock
 }
 
 // NewFakeClock 创建以 t 为当前时间的假时钟。
 func NewFakeClock(t time.Time) *FakeClock {
-	return &FakeClock{now: t}
+	return &FakeClock{clk: clocktest.NewFakeClock(t)}
 }
 
 // Now 返回假时钟的当前时间。
-func (c *FakeClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.now
-}
+func (c *FakeClock) Now() time.Time { return c.clk.Now() }
 
 // After 返回等待通道：假时钟推进到该等待的截止时间时，通道收到信号。
 //
@@ -106,72 +99,25 @@ func (c *FakeClock) After(d time.Duration) <-chan time.Time {
 	return c.NewTimer(d).C()
 }
 
-// NewTimer 返回可停 timer（#174）：Stop 把等待者从唤醒队列摘除并保证
-// C 永不再发信号。
+// NewTimer 返回可停 timer（#174）：Stop 把等待者摘除并保证
+// C 永不再发信号（clocktest 同语义单源）。
 func (c *FakeClock) NewTimer(d time.Duration) Timer {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	w := &fakeWaiter{deadline: c.now.Add(d), ch: make(chan time.Time, 1)}
-	t := &fakeTimer{clock: c, w: w}
-	if d <= 0 {
-		w.ch <- w.deadline
-		w.fired = true
-		return t
-	}
-	c.waiters = append(c.waiters, w)
-	return t
+	return &fakeTimer{t: c.clk.NewTimer(d)}
 }
 
-// fakeTimer 是 FakeClock 的可停 timer 面（#174）。
+// fakeTimer 是 Clock.NewTimer 的接口适配面：clocktest 的 Timer 以**只读通道
+// 字段 C** 暴露（timex.Clock 与 stdlib 逐字同形），本仓 Timer 接口是 C()
+// 方法形态（v0.5.x 面保持）——薄壳转接。
 type fakeTimer struct {
-	clock *FakeClock
-	w     *fakeWaiter
+	t *timex.Timer
 }
 
-func (t *fakeTimer) C() <-chan time.Time { return t.w.ch }
+func (t *fakeTimer) C() <-chan time.Time { return t.t.C }
 
-// Stop 把等待者摘出唤醒队列（幂等）：未触发过返回 true，摘除后 C 永不再
-// 收到信号。
-func (t *fakeTimer) Stop() bool {
-	c := t.clock
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if t.w.fired {
-		return false
-	}
-	for i, w := range c.waiters {
-		if w == t.w {
-			t.w.fired = true // 复用 fired 标记「已离开等待队列」
-			c.waiters = append(c.waiters[:i], c.waiters[i+1:]...)
-			return true
-		}
-	}
-	return false
-}
+// Stop 停止 timer：未触发过返回 true（并保证 C 永不再发信号）；已触发或
+// 已停止返回 false。幂等可重入（clocktest 同语义）。
+func (t *fakeTimer) Stop() bool { return t.t.Stop() }
 
-// Advance 推进假时钟 d，并唤醒所有已到期的等待者。
-func (c *FakeClock) Advance(d time.Duration) {
-	c.mu.Lock()
-	c.now = c.now.Add(d)
-	now := c.now
-	fired := make([]*fakeWaiter, 0, len(c.waiters))
-	rest := c.waiters[:0]
-	for _, w := range c.waiters {
-		if !w.deadline.After(now) {
-			w.fired = true
-			fired = append(fired, w)
-			continue
-		}
-		rest = append(rest, w)
-	}
-	c.waiters = rest
-	c.mu.Unlock()
-
-	for _, w := range fired {
-		select {
-		case w.ch <- w.deadline:
-		default:
-		}
-	}
-}
+// Advance 推进假时钟 d，并同步唤醒所有已到期的等待者（返回即已投递——
+// clocktest 同语义单源）。
+func (c *FakeClock) Advance(d time.Duration) { c.clk.Advance(d) }

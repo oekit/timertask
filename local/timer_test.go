@@ -123,10 +123,8 @@ func TestScheduler_Wake_StopsAbandonedTimer(t *testing.T) {
 	}
 
 	// 假时钟的等待队列不堆积：遗留等待者不超过当前这轮的 1 个
-	// （白盒：同包测试可直接读 waiters； Stop 已把旧等待者摘出队列）
-	base.mu.Lock()
-	n := len(base.waiters)
-	base.mu.Unlock()
+	// （白盒：clocktest.Pending() 计等待集——Stop 已把旧等待者摘出队列）
+	n := base.clk.Pending()
 	if n > 1 {
 		t.Fatalf("假时钟等待者堆积 = %d, want <= 1（#174）", n)
 	}
