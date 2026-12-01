@@ -51,12 +51,14 @@ func (pq *priorityQueue) Pop() any {
 // LocalBackend 是基于内存的本地延迟任务实现。
 // 适用于单实例场景或开发测试环境。
 type LocalBackend struct {
-	handler    Handler
-	workers    int
-	retryCount int
-	retryDelay time.Duration
-	onFailure  func(*Task, error)
-	clock      Clock // #78：时间判断单源；nil 取 SystemClock{}
+	handler        Handler
+	workers        int
+	retryCount     int
+	retryDelay     time.Duration
+	traceExtractor func(ctx context.Context) string                          // timertask#341：Send 时抽 trace
+	traceBridge    func(ctx context.Context, traceID string) context.Context // timertask#341：执行时回注
+	onFailure      func(*Task, error)
+	clock          Clock // #78：时间判断单源；nil 取 SystemClock{}
 
 	// 优先队列
 	mu      sync.Mutex
@@ -91,17 +93,19 @@ func NewLocalBackend(handler Handler, opts ...TimerTaskOption) *LocalBackend {
 		clock = SystemClock{}
 	}
 	b := &LocalBackend{
-		handler:    handler,
-		workers:    cfg.workers,
-		retryCount: cfg.retryCount,
-		retryDelay: cfg.retryDelay,
-		onFailure:  cfg.onFailure,
-		clock:      clock,
-		queue:      make(priorityQueue, 0),
-		taskMap:    make(map[string]*localTaskItem),
-		inflight:   make(map[string]struct{}),
-		localQueue: make(chan *Task, 10000),
-		stopChan:   make(chan struct{}),
+		handler:        handler,
+		workers:        cfg.workers,
+		retryCount:     cfg.retryCount,
+		retryDelay:     cfg.retryDelay,
+		onFailure:      cfg.onFailure,
+		clock:          clock,
+		traceExtractor: cfg.traceExtractor,
+		traceBridge:    cfg.traceBridge,
+		queue:          make(priorityQueue, 0),
+		taskMap:        make(map[string]*localTaskItem),
+		inflight:       make(map[string]struct{}),
+		localQueue:     make(chan *Task, 10000),
+		stopChan:       make(chan struct{}),
 	}
 
 	heap.Init(&b.queue)
@@ -132,6 +136,11 @@ func (b *LocalBackend) Send(ctx context.Context, task *Task) error {
 	// #97：入队前深拷贝（Task 全为值字段，浅拷贝即全量拷贝）——缺省补齐与
 	// worker 侧改写都落在副本上，调用方对象保持提交时的原样。
 	c := *task
+	if c.TraceID == "" && b.traceExtractor != nil {
+		// trace 透传（timertask#341）：调用方 ctx 有 trace 就带上——任务级
+		// 显式赋值（c.TraceID 非空）优先，不覆盖。
+		c.TraceID = b.traceExtractor(ctx)
+	}
 	if c.CreateTime == 0 {
 		c.CreateTime = b.now().Unix()
 	}
@@ -327,6 +336,12 @@ func (b *LocalBackend) processTask(ctx context.Context, task *Task) {
 		delete(b.inflight, task.ID)
 		b.mu.Unlock()
 	}()
+
+	// trace 回注（timertask#341）：任务带 TraceID 且桥已注入时，handler 与
+	// 重试日志拿到的 ctx 同源贯穿「触发 → 执行」。
+	if task.TraceID != "" && b.traceBridge != nil {
+		ctx = b.traceBridge(ctx, task.TraceID)
+	}
 
 	outcome, err := RunWithRetry(ctx, task, b.handler, b.retryDelay, b.stopChan, RetryHooks{
 		OnRetry: func(attempt, maxRetry int) {

@@ -1,3 +1,9 @@
+## [v0.6.1] — 2026-12-02
+
+- feat: Task trace 透传槽位（timertask#341 trace 贯穿）——`Task.TraceID` 字段（redis 经 Task JSON 序列化天然跨进程持久化）+ `WithTraceExtractor(fn)`（Send 时从调用方 ctx 抽取落任务；任务显式赋值优先不覆盖）+ `WithTraceBridge(fn)`（执行时回注 handler ctx，触发与执行日志同源贯穿）；`BackendConfig` 导出面同步 +Redis/Local 双后端接线。缺省 nil=零行为零破坏。本包零 trace 依赖（依赖方向：被调度层不引 trace 面——桥由消费方注入，OTel 场景组装 tracing/traceid 的 SpanTraceFromContext/ContextWith）。redis 地板随根同 PR 抬 v0.6.1。
+
+关联问题单：timertask#341。
+
 ## [redis/v0.2.23] — 2026-12-02
 
 - build(deps): 嵌套地板 timertask v0.5.15 → v0.6.0（跟随 timertask v0.6.0 发版，release_train 嵌套 train）——父模块 local.Clock 归一 timex.Clock 类型别名 BREAKING（pkg#635 测试债 foundation 第三拍兑现）；redis 对父模块仅消费 Handler/TimerTaskOption 面，零迁移，本地 build+-race 全绿验证。

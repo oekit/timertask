@@ -35,6 +35,14 @@ type Task struct {
 	Action     string `json:"action"`      // 任务类型/动作名
 	Param      string `json:"param"`       // 业务参数（JSON 字符串）
 	Extra      string `json:"extra"`       // 扩展字段
+	// TraceID 是触发链路的 trace 透传槽位（timertask#341）：Send 时经
+	// WithTraceExtractor 从调用方 ctx 抽取落任务（或直接手工赋值），执行时
+	// 经 WithTraceBridge 回注 handler ctx——「触发链路 → 执行日志」同源
+	// 贯穿，一键定位。redis 后端经 Task JSON 序列化天然跨进程持久化。
+	// 空串 = 未透传（缺省零行为）。本包不引任何 trace 实现——提取/回注
+	// 桥由消费方注入（依赖方向：timertask 是被调度层，trace 面住
+	// tracing/traceid，注入形态 traceid.SpanTraceFromContext/ContextWith）。
+	TraceID string `json:"trace_id,omitempty"`
 	// RetryCount 已重试次数——**跨 claim 周期累计、单调不回退**（#189）：
 	// handler 与死信记录看到的值 = 入参/租约回投累计 + 本轮已试次数。
 	// 注意它与重试预算是两回事：预算（RunWithRetry 的循环边界）按每个
@@ -173,6 +181,10 @@ type config struct {
 	delivery          DeliveryMode
 	visibilityTimeout time.Duration // 仅 DeliveryAtLeastOnce：processing 租约时长
 	clock             Clock         // 时钟注入（#78）：nil 取 SystemClock{}——对齐 local/scheduler 的 Clock 形态
+	// trace 透传（timertask#341）：Send 时提取、执行时回注，桥由消费方注入
+	// （本包零 trace 依赖）。nil = 缺省零行为。
+	traceExtractor func(ctx context.Context) string
+	traceBridge    func(ctx context.Context, traceID string) context.Context
 }
 
 // WithClock 注入时钟（[#78](https://github.com/oekit/timertask/issues/78)、
@@ -236,6 +248,31 @@ func WithWorkers(n int) TimerTaskOption {
 			n = 1
 		}
 		c.workers = n
+	}
+}
+
+// WithTraceExtractor 设置 Send 时的 trace 提取器（timertask#341）：每次
+// Send 从调用方 ctx 抽取 trace 落入任务副本的 TraceID（任务已在 Task.TraceID
+// 显式赋值时以显式值为准，不覆盖）。nil/缺省 = 不提取，行为不变。
+// OTel 场景注入 tracing/traceid 的提取面（依赖方向：本包零 trace 依赖，
+// 桥由消费方组装）。
+func WithTraceExtractor(fn func(ctx context.Context) string) TimerTaskOption {
+	return func(c *config) {
+		if fn != nil {
+			c.traceExtractor = fn
+		}
+	}
+}
+
+// WithTraceBridge 设置执行时的 trace 回注桥（timertask#341）：task.TraceID
+// 非空时 handler（含重试路径）拿到的 ctx 为桥产物——logx.Ctx* 经注册的
+// 提取器自动注 trace_id，触发与执行的日志同源贯穿。nil/缺省 = 不回注，
+// 行为不变。OTel 场景注入 traceid.ContextWith 的偏应用形态。
+func WithTraceBridge(fn func(ctx context.Context, traceID string) context.Context) TimerTaskOption {
+	return func(c *config) {
+		if fn != nil {
+			c.traceBridge = fn
+		}
 	}
 }
 
@@ -317,6 +354,12 @@ type BackendConfig struct {
 	Delivery DeliveryMode
 	// VisibilityTimeout at-least-once 模式的租约时长。
 	VisibilityTimeout time.Duration
+	// TraceExtractor Send 时从调用方 ctx 抽取 trace 落 Task.TraceID
+	// （timertask#341；可为 nil）。OTel 场景注入 traceid 包的提取面。
+	TraceExtractor func(ctx context.Context) string
+	// TraceBridge 执行时把 Task.TraceID 回注 handler ctx（timertask#341；
+	// 可为 nil）。OTel 场景注入 traceid.ContextWith 的偏应用形态。
+	TraceBridge func(ctx context.Context, traceID string) context.Context
 	// Clock 时钟抽象（#78/#152）：LocalBackend 与 Redis 后端的时间判断都走
 	// 本接口，注入假时钟后「到点触发」场景不必真睡即可断言。nil 表示
 	// SystemClock{}（调用方自行兜底）。
@@ -338,5 +381,7 @@ func ResolveOptions(opts ...TimerTaskOption) BackendConfig {
 		Delivery:          cfg.delivery,
 		VisibilityTimeout: cfg.visibilityTimeout,
 		Clock:             cfg.clock,
+		TraceExtractor:    cfg.traceExtractor,
+		TraceBridge:       cfg.traceBridge,
 	}
 }
