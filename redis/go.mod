@@ -4,10 +4,10 @@ go 1.26.0
 
 require (
 	github.com/alicebob/miniredis/v2 v2.40.0
-	github.com/oekit/concurrency v0.42.0
+	github.com/oekit/concurrency v0.43.0
 	github.com/oekit/logx v0.14.0
-	github.com/oekit/pkg v0.66.0
-	github.com/oekit/timertask v0.5.14
+	github.com/oekit/pkg v0.67.0
+	github.com/oekit/timertask v0.5.15
 	github.com/redis/go-redis/v9 v9.23.0
 )
 
