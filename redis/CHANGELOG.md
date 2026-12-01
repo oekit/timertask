@@ -2,6 +2,13 @@
 
 由 oekit/timertask v0.2.0 拆分而来（Redis 形态独立成模块）。
 
+## [v0.2.23] — 2026-12-02
+
+- build: 嵌套地板 timertask v0.5.15 → v0.6.0（跟随 timertask v0.6.0 发版，release_train 嵌套 train）——父模块 local.Clock 归一 timex.Clock 类型别名 BREAKING（pkg#635 测试债 foundation 第三拍兑现）；redis 对父模块仅消费 Handler/TimerTaskOption 面，零迁移。本地 build+`-race` 全绿验证。
+
+关联问题单：pkg#635、timertask#338。
+
+
 ## [v0.2.22] — 2026-11-18
 
 - 跟随 timertask v0.5.8 发版（release_train 嵌套 train）（timertask#260、timertask#261、timertask#262）
