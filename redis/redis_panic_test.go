@@ -21,11 +21,13 @@ func TestRedisBackend_HandlerPanic_TreatedAsFailure(t *testing.T) {
 	c := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = c.Close() })
 
+	retried := make(chan struct{}, 1)
 	var attempts atomic.Int32
 	handler := func(ctx context.Context, task *timertask.Task) error {
 		if attempts.Add(1) == 1 {
 			panic("handler boom")
 		}
+		signalChan(retried)
 		return nil // 重试成功
 	}
 	cfg := timertask.ResolveOptions([]timertask.TimerTaskOption{
@@ -46,11 +48,8 @@ func TestRedisBackend_HandlerPanic_TreatedAsFailure(t *testing.T) {
 		shardManager: NewShardManager("test", c, cfg.Buckets),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	go func() { _ = b.Start(ctx) }()
-	time.Sleep(20 * time.Millisecond)
-
 	if err := b.Send(ctx, &timertask.Task{
 		ID:       "panic-1",
 		EndTime:  time.Now().Unix(),
@@ -60,13 +59,23 @@ func TestRedisBackend_HandlerPanic_TreatedAsFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	startDone := make(chan error, 1)
+	go func() { startDone <- b.Start(ctx) }()
+
 	// 第一次 panic 后应重试并成功
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && attempts.Load() < 2 {
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-retried:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("expected retry after handler panic, got %d attempts", attempts.Load())
 	}
 	if got := attempts.Load(); got < 2 {
 		t.Fatalf("expected retry after handler panic, got %d attempts", got)
+	}
+	cancel()
+	select {
+	case <-startDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not return after cancel")
 	}
 }
 
@@ -75,8 +84,13 @@ func TestRedisBackend_HandlerPanic_TreatedAsFailure(t *testing.T) {
 func TestRedisBackend_HandlerPanicAlways_DeadLetter(t *testing.T) {
 	mr := miniredis.RunT(t)
 	c := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = c.Close() })
+	t.Cleanup(func() {
+		if err := c.Close(); err != nil {
+			t.Logf("close redis client: %v", err)
+		}
+	})
 
+	failed := make(chan struct{}, 1)
 	handler := func(ctx context.Context, task *timertask.Task) error {
 		panic("handler always boom")
 	}
@@ -86,9 +100,12 @@ func TestRedisBackend_HandlerPanicAlways_DeadLetter(t *testing.T) {
 		timertask.WithRetry(0, 10*time.Millisecond),
 	}...)
 	b := &RedisBackend{
-		client:       c,
-		buzType:      "test",
-		handler:      handler,
+		client:  c,
+		buzType: "test",
+		handler: handler,
+		onFailure: func(task *timertask.Task, err error) {
+			signalChan(failed)
+		},
 		buckets:      cfg.Buckets,
 		workers:      cfg.Workers,
 		retryCount:   cfg.RetryCount,
@@ -98,11 +115,8 @@ func TestRedisBackend_HandlerPanicAlways_DeadLetter(t *testing.T) {
 		shardManager: NewShardManager("test", c, cfg.Buckets),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	go func() { _ = b.Start(ctx) }()
-	time.Sleep(20 * time.Millisecond)
-
 	if err := b.Send(ctx, &timertask.Task{
 		ID:       "panic-dead-1",
 		EndTime:  time.Now().Unix(),
@@ -112,17 +126,29 @@ func TestRedisBackend_HandlerPanicAlways_DeadLetter(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// consumeRemoteLoop 500ms 一轮，留足等待窗口
-	deadKey := "{timertask.test}.dead"
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		n, err := c.ZCard(context.Background(), deadKey).Result()
-		if err == nil && n == 1 {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
+	startDone := make(chan error, 1)
+	go func() { startDone <- b.Start(ctx) }()
+
+	// onFailure 在 sendToDeadLetter 完成后同步触发，收到信号即死信已落盘
+	select {
+	case <-failed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected onFailure after panic exhaustion")
 	}
-	t.Fatalf("expected task in dead letter ZSet %s after panic exhaustion", deadKey)
+	deadKey := "{timertask.test}.dead"
+	n, err := c.ZCard(context.Background(), deadKey).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("expected task in dead letter ZSet %s after panic exhaustion, got zcard=%d", deadKey, n)
+	}
+	cancel()
+	select {
+	case <-startDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not return after cancel")
+	}
 }
 
 // TestRedisBackend_NegativeMaxRetry_Normalized 回归：负 MaxRetry 的任务此前

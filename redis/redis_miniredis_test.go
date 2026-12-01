@@ -3,6 +3,8 @@ package redis
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -10,6 +12,65 @@ import (
 	"github.com/oekit/timertask"
 	goredis "github.com/redis/go-redis/v9"
 )
+
+// syncClock 是并发安全的测试假时钟，供多 goroutine 场景（Start + renewLoop +
+// reapExpiredLeases）下零 sleep 推进时间。
+type syncClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newSyncClock(t time.Time) *syncClock {
+	return &syncClock{now: t}
+}
+
+func (c *syncClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *syncClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+// redisCmdHook 拦截 go-redis 单条命令的执行前后，用于在测试中把「命令已发出 /
+// 已落盘」转换成确定性 channel 信号，替代固定休眠轮询或猜测窗口。
+type redisCmdHook struct {
+	before func(cmd goredis.Cmder)
+	after  func(cmd goredis.Cmder, err error)
+}
+
+func (h *redisCmdHook) DialHook(next goredis.DialHook) goredis.DialHook {
+	return next
+}
+
+func (h *redisCmdHook) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
+	return func(ctx context.Context, cmd goredis.Cmder) error {
+		if h.before != nil {
+			h.before(cmd)
+		}
+		err := next(ctx, cmd)
+		if h.after != nil {
+			h.after(cmd, err)
+		}
+		return err
+	}
+}
+
+func (h *redisCmdHook) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return next
+}
+
+// signalChan 向带缓冲信号 channel 非阻塞发信号，防止测试 goroutine 泄漏。
+func signalChan(ch chan<- struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
 
 func newTestRedisBackend(t *testing.T) (*RedisBackend, *miniredis.Miniredis) {
 	t.Helper()
@@ -388,8 +449,22 @@ func TestDeleteScript_TonumberComparison(t *testing.T) {
 // （LocalBackend 已有 stopOnce，Redis 侧漏改）。钉住：二次 Start 不 panic。
 func TestRedisBackend_SecondStart_NoPanic(t *testing.T) {
 	b, _ := newTestRedisBackend(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	assigned := make(chan struct{}, 1)
+	hbKey := b.shardManager.heartbeatKey()
+	b.client.AddHook(&redisCmdHook{
+		after: func(cmd goredis.Cmder, err error) {
+			if err != nil || cmd.Name() != "zrange" {
+				return
+			}
+			args := cmd.Args()
+			if len(args) >= 2 && args[1] == hbKey {
+				signalChan(assigned)
+			}
+		},
+	})
 
 	defer func() {
 		if r := recover(); r != nil {
@@ -397,12 +472,28 @@ func TestRedisBackend_SecondStart_NoPanic(t *testing.T) {
 		}
 	}()
 
-	// 第一次 Start：正常跑完优雅停机路径
-	_ = b.Start(ctx)
-	time.Sleep(50 * time.Millisecond)
+	// 第一次 Start：等初始心跳+分片分配完成再取消，正常跑完优雅停机路径（Start 同步返回即停机收尾完毕）
+	startErr1 := make(chan error, 1)
+	go func() { startErr1 <- b.Start(ctx) }()
+	select {
+	case <-assigned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial shard assign did not run")
+	}
+	cancel()
+	select {
+	case err := <-startErr1:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("first Start = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first Start did not return after cancel")
+	}
 
-	// 第二次 Start：用已取消的 ctx，应立即返回而非 panic
+	// 第二次 Start：用已取消的 ctx，应立即返回 ErrBackendStopped 而非 panic
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	cancel2()
-	_ = b.Start(ctx2)
+	if err := b.Start(ctx2); !errors.Is(err, timertask.ErrBackendStopped) {
+		t.Fatalf("second Start = %v, want ErrBackendStopped", err)
+	}
 }
