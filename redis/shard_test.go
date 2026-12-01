@@ -41,6 +41,21 @@ func TestShardManager_GenerateClientID_Fallback(t *testing.T) {
 func TestShardManager_StartHeartbeat_RunsThenStops(t *testing.T) {
 	s, mr := newTestShardManager(t, "test-svc")
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	hbDone := make(chan struct{}, 1)
+	hbKey := s.heartbeatKey()
+	s.client.AddHook(&redisCmdHook{
+		after: func(cmd goredis.Cmder, err error) {
+			if err != nil || cmd.Name() != "zadd" {
+				return
+			}
+			args := cmd.Args()
+			if len(args) >= 2 && args[1] == hbKey {
+				signalChan(hbDone)
+			}
+		},
+	})
 
 	done := make(chan struct{})
 	go func() {
@@ -48,11 +63,18 @@ func TestShardManager_StartHeartbeat_RunsThenStops(t *testing.T) {
 		close(done)
 	}()
 
-	// Wait long enough for at least one heartbeat tick (default 300ms).
-	time.Sleep(400 * time.Millisecond)
+	// Wait deterministically for at least one heartbeat ZADD to complete.
+	select {
+	case <-hbDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("heartbeat ZADD did not run within 5s")
+	}
 
 	// Verify ZADD was applied to miniredis.
-	members, _ := mr.ZMembers(s.heartbeatKey())
+	members, err := mr.ZMembers(hbKey)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(members) == 0 {
 		t.Errorf("expected at least one heartbeat member, got 0")
 	}
@@ -71,7 +93,7 @@ func TestShardManager_StartHeartbeat_RunsThenStops(t *testing.T) {
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("StartHeartbeat did not return after ctx cancel")
 	}
 }
@@ -109,17 +131,36 @@ func TestShardManager_StartAssign_EmptyMembership(t *testing.T) {
 func TestShardManager_StartAssign_RunsThenStops(t *testing.T) {
 	s, _ := newTestShardManager(t, "test-svc")
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	assigned := make(chan struct{}, 1)
+	hbKey := s.heartbeatKey()
+	s.client.AddHook(&redisCmdHook{
+		after: func(cmd goredis.Cmder, err error) {
+			if err != nil || cmd.Name() != "zrange" {
+				return
+			}
+			args := cmd.Args()
+			if len(args) >= 2 && args[1] == hbKey {
+				signalChan(assigned)
+			}
+		},
+	})
 
 	done := make(chan struct{})
 	go func() {
 		s.StartAssign(ctx)
 		close(done)
 	}()
-	time.Sleep(100 * time.Millisecond) // initial assign
+	select {
+	case <-assigned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial assignShards did not run within 5s")
+	}
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("StartAssign did not return after ctx cancel")
 	}
 }

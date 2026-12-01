@@ -3,7 +3,6 @@ package redis
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,9 +17,9 @@ import (
 // 都显式返回 timertask.ErrBackendStopped。
 func TestRedisBackend_SecondStart_ErrBackendStopped(t *testing.T) {
 	b, _ := newTestRedisBackend(t)
-	var ran atomic.Int32
+	ran := make(chan struct{}, 1)
 	b.handler = func(ctx context.Context, task *timertask.Task) error {
-		ran.Add(1)
+		signalChan(ran)
 		return nil
 	}
 
@@ -31,11 +30,9 @@ func TestRedisBackend_SecondStart_ErrBackendStopped(t *testing.T) {
 	if err := b.Send(context.Background(), &timertask.Task{ID: "c1", EndTime: time.Now().Unix()}); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && ran.Load() == 0 {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if ran.Load() == 0 {
+	select {
+	case <-ran:
+	case <-time.After(5 * time.Second):
 		t.Fatal("handler 未执行（正对照失败）")
 	}
 	cancel1()
