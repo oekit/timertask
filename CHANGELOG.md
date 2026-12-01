@@ -1,3 +1,7 @@
+## [v0.6.0] — 2026-12-02
+
+- **BREAKING**（refactor）：`local.Clock` 归一为 `timex.Clock`（**类型别名**）——测试债 foundation 第三拍（pkg#635 迁移计划「local.Clock 归一 BREAKING」兑现）：Clock 接口获得 Since/NewTicker 全集；`local.Timer` **接口删除**（改 `*timex.Timer` 具体类型别名）；`Timer.C()` 方法改 `C` 字段（与 stdlib time.Timer 同形）；`SystemClock` 归一 `timex.SystemClock`。`FakeClock` 归一 `clocktest.FakeClock`（能力全集：NewTicker/AdvanceAll/BlockUntil/Since/Reset）。消费方迁移：`.C()` 调用改 `.C` 字段读、`local.Timer` 类型改 `*timex.Timer`、`local.SystemClock{}` 改 `local.SystemClock{}`（别名不变）。cron/redis 测试与调度器全量迁移，-race 绿。pkg 地板 v0.66.0→v0.67.0。
+
 ## [v0.5.15] — 2026-12-01
 
 - refactor(local): FakeClock 组合 clocktest 单源——测试债 foundation 第二拍 B 路径（pkg#635 迁移计划 §1-B）：waiter/Advance 同步唤醒逻辑收编 pkg/timex/clocktest（Advance 同步投递/Stop 摘除零泄漏语义单源），本类型只保留 v0.5.x 接口面（Clock/Timer 接口、NewTimer 返回本包 Timer、C() 方法形态）——**无 breaking**，cron/redis 测试与生产注入零改动；白盒等待者堆积断言改 clocktest.Pending() 计数。pkg 地板 v0.65.0→v0.66.0（clocktest Pending 面）。下一 minor 公告：local.Clock 归一 timex.Clock（BREAKING 进 BOM 索引，pkg#635 迁移计划预留）。

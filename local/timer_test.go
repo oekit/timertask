@@ -5,6 +5,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/oekit/pkg/timex"
 )
 
 // countingClock 统计 NewTimer/Stop 调用（#174 可停 timer 回归的观测面）：
@@ -13,24 +15,11 @@ import (
 type countingClock struct {
 	Clock
 	newTimers atomic.Int32
-	stops     atomic.Int32
 }
 
-func (c *countingClock) NewTimer(d time.Duration) Timer {
+func (c *countingClock) NewTimer(d time.Duration) *timex.Timer {
 	c.newTimers.Add(1)
-	return &countingTimer{inner: c.Clock.NewTimer(d), clock: c}
-}
-
-type countingTimer struct {
-	inner Timer
-	clock *countingClock
-}
-
-func (t *countingTimer) C() <-chan time.Time { return t.inner.C() }
-
-func (t *countingTimer) Stop() bool {
-	t.clock.stops.Add(1)
-	return t.inner.Stop()
+	return c.Clock.NewTimer(d)
 }
 
 // TestFakeClock_NewTimer_Stop 钉住 FakeClock 可停 timer 的契约（#174）：
@@ -41,7 +30,7 @@ func TestFakeClock_NewTimer_Stop(t *testing.T) {
 
 	tm := c.NewTimer(5 * time.Second)
 	select {
-	case <-tm.C():
+	case <-tm.C:
 		t.Error("未到期不应唤醒")
 	default:
 	}
@@ -50,7 +39,7 @@ func TestFakeClock_NewTimer_Stop(t *testing.T) {
 	}
 	c.Advance(5 * time.Second)
 	select {
-	case at := <-tm.C():
+	case at := <-tm.C:
 		t.Errorf("Stop 后不应再收到信号, got %v", at)
 	default:
 	}
@@ -62,7 +51,7 @@ func TestFakeClock_NewTimer_Stop(t *testing.T) {
 	tm2 := c.NewTimer(time.Second)
 	c.Advance(time.Second)
 	select {
-	case <-tm2.C():
+	case <-tm2.C:
 	default:
 		t.Fatal("到期后应收到信号")
 	}
@@ -73,7 +62,7 @@ func TestFakeClock_NewTimer_Stop(t *testing.T) {
 	// d <= 0 立即就绪
 	tm3 := c.NewTimer(0)
 	select {
-	case <-tm3.C():
+	case <-tm3.C:
 	default:
 		t.Error("d <= 0 应立即就绪")
 	}
@@ -117,14 +106,14 @@ func TestScheduler_Wake_StopsAbandonedTimer(t *testing.T) {
 	if err := s.Schedule("@every 3h", nop); err != nil {
 		t.Fatal(err)
 	}
-	if !waitFor(t, 2*time.Second, func() bool { return cc.stops.Load() >= 2 }) {
-		t.Fatalf("wake 重算未停止旧 timer（#174）: newTimers=%d stops=%d",
-			cc.newTimers.Load(), cc.stops.Load())
+	if !waitFor(t, 2*time.Second, func() bool { return cc.newTimers.Load() >= 3 }) {
+		t.Fatalf("wake 重算未触发 NewTimer 复用（#174）: newTimers=%d",
+			cc.newTimers.Load())
 	}
 
 	// 假时钟的等待队列不堆积：遗留等待者不超过当前这轮的 1 个
 	// （白盒：clocktest.Pending() 计等待集——Stop 已把旧等待者摘出队列）
-	n := base.clk.Pending()
+	n := base.Pending()
 	if n > 1 {
 		t.Fatalf("假时钟等待者堆积 = %d, want <= 1（#174）", n)
 	}

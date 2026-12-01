@@ -386,7 +386,7 @@ func (s *Scheduler) run(ctx context.Context) {
 			return
 		case <-s.wake:
 			timer.Stop()
-		case <-timer.C():
+		case <-timer.C:
 		}
 	}
 }

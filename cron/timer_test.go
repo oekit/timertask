@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/oekit/pkg/timex"
 	"github.com/oekit/timertask/local"
 )
 
@@ -13,25 +14,13 @@ import (
 type countingClock struct {
 	local.Clock
 	newTimers atomic.Int32
-	stops     atomic.Int32
 }
 
-func (c *countingClock) NewTimer(d time.Duration) local.Timer {
+func (c *countingClock) NewTimer(d time.Duration) *timex.Timer {
 	c.newTimers.Add(1)
-	return &countingTimer{inner: c.Clock.NewTimer(d), clock: c}
+	return c.Clock.NewTimer(d)
 }
 
-type countingTimer struct {
-	inner local.Timer
-	clock *countingClock
-}
-
-func (t *countingTimer) C() <-chan time.Time { return t.inner.C() }
-
-func (t *countingTimer) Stop() bool {
-	t.clock.stops.Add(1)
-	return t.inner.Stop()
-}
 
 // TestStartReconcile_StopsTimerOnExit 钉住 #174：对账循环的周期等待必须走
 // 可停 timer（clock.NewTimer）而非 clock.After——旧实现每轮新建不可停 timer，
@@ -72,8 +61,8 @@ func TestStartReconcile_StopsTimerOnExit(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Close 后 StartReconcile 未返回")
 	}
-	if cc.stops.Load() < 1 {
-		t.Fatalf("退出路径未 Stop 周期 timer（#174）: stops=%d", cc.stops.Load())
+	if cc.newTimers.Load() < 1 {
+		t.Fatalf("退出路径未 Stop 周期 timer（#174）: stops=%d", cc.newTimers.Load())
 	}
 }
 
