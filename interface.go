@@ -182,7 +182,7 @@ type config struct {
 	visibilityTimeout time.Duration // 仅 DeliveryAtLeastOnce：processing 租约时长
 	clock             Clock         // 时钟注入（#78）：nil 取 SystemClock{}——对齐 local/scheduler 的 Clock 形态
 	// trace 透传（timertask#341）：Send 时提取、执行时回注，桥由消费方注入
-	//（本包零 trace 依赖）。nil = 缺省零行为。
+	// （本包零 trace 依赖）。nil = 缺省零行为。
 	traceExtractor func(ctx context.Context) string
 	traceBridge    func(ctx context.Context, traceID string) context.Context
 }
@@ -355,7 +355,7 @@ type BackendConfig struct {
 	// VisibilityTimeout at-least-once 模式的租约时长。
 	VisibilityTimeout time.Duration
 	// TraceExtractor Send 时从调用方 ctx 抽取 trace 落 Task.TraceID
-	//（timertask#341；可为 nil）。OTel 场景注入 traceid 包的提取面。
+	// （timertask#341；可为 nil）。OTel 场景注入 traceid 包的提取面。
 	TraceExtractor func(ctx context.Context) string
 	// TraceBridge 执行时把 Task.TraceID 回注 handler ctx（timertask#341；
 	// 可为 nil）。OTel 场景注入 traceid.ContextWith 的偏应用形态。
