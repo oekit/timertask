@@ -98,6 +98,11 @@ type RedisBackend struct {
 	retryCount int
 	retryDelay time.Duration
 
+	// trace 透传（timertask#341）：Send 时提取落 member JSON（跨进程持久化
+	// 天然成立——Task 序列化带 trace_id）、processTask 时回注 handler ctx。
+	traceExtractor func(ctx context.Context) string
+	traceBridge    func(ctx context.Context, traceID string) context.Context
+
 	// 分片管理
 	shardManager *ShardManager
 
@@ -156,6 +161,8 @@ func NewRedisBackend(buzType string, client goredis.UniversalClient, handler tim
 		delivery:          cfg.Delivery,
 		visibilityTimeout: cfg.VisibilityTimeout,
 		clock:             cfg.Clock,
+		traceExtractor:    cfg.TraceExtractor,
+		traceBridge:       cfg.TraceBridge,
 		localQueue:        make(chan *claim, 100000),
 		stopChan:          make(chan struct{}),
 	}
@@ -200,6 +207,13 @@ func (b *RedisBackend) Send(ctx context.Context, task *timertask.Task) error {
 	b.mu.Unlock()
 	if stopped {
 		return timertask.ErrBackendStopped
+	}
+	// trace 透传（timertask#341）：调用方 ctx 有 trace 且任务未显式赋值时
+	// 提取落任务——canonicalMember 序列化带 trace_id，跨进程持久化。
+	if task.TraceID == "" && b.traceExtractor != nil {
+		c := *task
+		c.TraceID = b.traceExtractor(ctx)
+		task = &c
 	}
 	// 规范化 member 单源 canonicalMember（#188）：补 MaxRetry 缺省、钉
 	// CreateTime=EndTime（#75）、RetryCount 归零（#188）——Send 与两条回投
@@ -614,6 +628,11 @@ func (b *RedisBackend) handleInterruptedClaim(c *claim) {
 // 下成功或终态失败会 Ack 租约。
 func (b *RedisBackend) processTask(ctx context.Context, c *claim) {
 	task := c.task
+	// trace 回注（timertask#341）：member JSON 带来的 TraceID 经桥回注
+	// handler ctx——跨进程触发链路与执行日志同源。
+	if task.TraceID != "" && b.traceBridge != nil {
+		ctx = b.traceBridge(ctx, task.TraceID)
+	}
 	// terminal 标记「本次处理已到终态」（成功 / 已进死信）——只有终态才 Ack 租约。
 	//
 	// 此前 defer 里的 Ack 在**每条**返回路径上都执行，包括「重试窗口内被
