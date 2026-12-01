@@ -239,15 +239,26 @@ func TestLocalBackend_StartAndExecute(t *testing.T) {
 
 func TestLocalBackend_LocalPendingCount(t *testing.T) {
 	// 任务被 worker 消费前应当出现在 localQueue 中
+	started := make(chan struct{}, 1)
 	b := NewLocalBackend(func(ctx context.Context, task *Task) error {
-		time.Sleep(50 * time.Millisecond) // 模拟慢处理
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		time.Sleep(50 * time.Millisecond) // 真·时间依赖：模拟慢 handler 制造积压，与被测语义绑定
 		return nil
 	}, WithWorkers(1))
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	go func() { _ = b.Start(ctx) }()
-	time.Sleep(50 * time.Millisecond) // 让 worker 启动
+	startErr := make(chan error, 1)
+	go func() { startErr <- b.Start(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case <-startErr:
+		case <-time.After(5 * time.Second):
+			t.Error("Start did not return after cancel")
+		}
+	}()
 
 	for i := 0; i < 3; i++ {
 		task := &Task{
@@ -260,6 +271,13 @@ func TestLocalBackend_LocalPendingCount(t *testing.T) {
 		}
 	}
 
+	// 等 worker 实际拉起并开始消费首个任务（慢 handler 持有期间剩余任务停留在 localQueue）
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for worker to start processing")
+	}
+
 	// 此时 worker 应至少处理了 1 个，localQueue 应有计数变化
 	if got := b.LocalPendingCount(); got < 0 {
 		t.Errorf("expected non-negative count, got %d", got)
@@ -269,6 +287,7 @@ func TestLocalBackend_LocalPendingCount(t *testing.T) {
 func TestLocalBackend_HandlerError_Retries(t *testing.T) {
 	// handler 总是失败，应当走 MaxRetry 次后放弃。
 	var attempts atomic.Int32
+	exhausted := make(chan struct{}, 1)
 	handler := func(ctx context.Context, task *Task) error {
 		attempts.Add(1)
 		return errors.New("always fail")
@@ -276,12 +295,24 @@ func TestLocalBackend_HandlerError_Retries(t *testing.T) {
 	b := NewLocalBackend(handler,
 		WithWorkers(1),
 		WithRetry(2, 10*time.Millisecond), // MaxRetry=2 表示 i=0,1,2 三次尝试
+		WithOnFailure(func(task *Task, err error) {
+			select {
+			case exhausted <- struct{}{}:
+			default:
+			}
+		}),
 	)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	go func() { _ = b.Start(ctx) }()
-	time.Sleep(20 * time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	startErr := make(chan error, 1)
+	go func() { startErr <- b.Start(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case <-startErr:
+		case <-time.After(5 * time.Second):
+			t.Error("Start did not return after cancel")
+		}
+	}()
 
 	task := &Task{
 		ID:       "fail-1",
@@ -293,10 +324,11 @@ func TestLocalBackend_HandlerError_Retries(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 等所有重试完成
-	deadline := time.Now().Add(1 * time.Second)
-	for time.Now().Before(deadline) && attempts.Load() < 3 {
-		time.Sleep(20 * time.Millisecond)
+	// 等所有重试耗尽并触发 onFailure
+	select {
+	case <-exhausted:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timeout waiting for retries to exhaust, attempts=%d", attempts.Load())
 	}
 	if got := attempts.Load(); got < 3 {
 		t.Errorf("expected at least 3 attempts (1 initial + 2 retries), got %d", got)

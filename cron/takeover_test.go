@@ -25,24 +25,26 @@ type probingClock struct {
 	local.Clock
 	mu   sync.Mutex
 	durs []time.Duration
+	// watch/watched 是「特定请求时长」的注册观测面：NewTimer(d) 命中 watch
+	// 时向 watched 发一个信号（cap-1，满则丢——durs 计数兜底断言）。只让被
+	// 观测的时长进信道，引擎自身的周期 timer 注册不会污染等待面。
+	watch   time.Duration
+	watched chan struct{}
 }
 
 func (c *probingClock) NewTimer(d time.Duration) *timex.Timer {
 	c.mu.Lock()
 	c.durs = append(c.durs, d)
+	hit := c.watched != nil && d == c.watch
 	c.mu.Unlock()
-	return c.Clock.NewTimer(d)
-}
-
-func (c *probingClock) requested(d time.Duration) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, got := range c.durs {
-		if got == d {
-			return true
+	tm := c.Clock.NewTimer(d)
+	if hit {
+		select {
+		case c.watched <- struct{}{}:
+		default:
 		}
 	}
-	return false
+	return tm
 }
 
 func (c *probingClock) count(d time.Duration) int {
@@ -74,30 +76,53 @@ func (m *contendOnceMutex) Unlock(_ context.Context, _ string, _ string) error {
 
 // queryLedger 是外置台账的可查询测试替身（#292）：实现 LedgerQuery，
 // 按 (planID, trigger) 报告是否已有非 skip 执行记录（线程安全，可多实例共享）。
+// recorded/onRan 是测试信号钩子（可为 nil）：Record 每次落一条台账发一个
+// 信号、Ran 每次被查询发一个信号——等待面从「轮询 records 长度 + 真睡」
+// 换成信号驱动的 select 超时。
 type queryLedger struct {
 	mu       sync.Mutex
 	recs     []RunRecord
 	queryErr error
+	recorded chan struct{}
+	onRan    func()
+}
+
+func (l *queryLedger) notifyRecorded() {
+	if l.recorded == nil {
+		return
+	}
+	select {
+	case l.recorded <- struct{}{}:
+	default:
+	}
 }
 
 func (l *queryLedger) Record(_ context.Context, rec RunRecord) {
 	l.mu.Lock()
 	l.recs = append(l.recs, rec)
 	l.mu.Unlock()
+	l.notifyRecorded()
 }
 
 func (l *queryLedger) Ran(_ context.Context, planID, trigger string) (bool, error) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.queryErr != nil {
-		return false, l.queryErr
+		err := l.queryErr
+		l.mu.Unlock()
+		return false, err
 	}
+	var ran bool
 	for _, rec := range l.recs {
 		if rec.PlanID == planID && rec.Trigger == trigger && !rec.Skipped {
-			return true, nil
+			ran = true
+			break
 		}
 	}
-	return false, nil
+	l.mu.Unlock()
+	if l.onRan != nil {
+		l.onRan()
+	}
+	return ran, nil
 }
 
 func (l *queryLedger) records() []RunRecord {
@@ -107,22 +132,30 @@ func (l *queryLedger) records() []RunRecord {
 }
 
 // newTakeoverScheduler 构造接管重试测试的假时钟调度器：probingClock 观测
-// NewTimer 请求时长（#259 注入时钟的断言面），测试退出自动 Close。
+// NewTimer 请求时长（#259 注入时钟的断言面），测试退出自动 Close。第 4 个
+// 返回值是内置台账的落地信号（queryLedger.recorded，每条 Record 一个信号）
+// ——waitRecSig 据此信号驱动等台账，不轮询真睡；测试用 WithLedger 覆盖
+// 台账时该信号不再有信号可收，改用自己的台账信号面。
 //
 // 缺省注入一个空的 queryLedger（#292）：接管重试要求台账可核验，只写不查
 // 的台账会让重试保守放弃——接管路径的测试需要可查询面；测试可用
 // WithLedger 覆盖成共享台账或只写台账。
-func newTakeoverScheduler(t *testing.T, exec Executor, m Mutex, opts ...CronOption) (*Scheduler, *local.FakeClock, *probingClock) {
+func newTakeoverScheduler(t *testing.T, exec Executor, m Mutex, opts ...CronOption) (*Scheduler, *local.FakeClock, *probingClock, <-chan struct{}) {
 	t.Helper()
 	base := local.NewFakeClock(testEpoch())
-	pc := &probingClock{Clock: base}
+	pc := &probingClock{
+		Clock:   base,
+		watch:   takeoverRetryTTL + takeoverRetryGuard,
+		watched: make(chan struct{}, 1),
+	}
+	recSig := make(chan struct{}, 8)
 	baseOpts := make([]CronOption, 0, 5+len(opts))
 	baseOpts = append(baseOpts,
 		WithClock(pc),
 		WithMutex(m),
 		WithRetryBudget(RetryBudget{Attempts: 1, Timeout: time.Second, Slack: time.Second}),
 		WithInstance("test"),
-		WithLedger(&queryLedger{}),
+		WithLedger(&queryLedger{recorded: recSig}),
 	)
 	s := New(exec, append(baseOpts, opts...)...)
 	t.Cleanup(func() {
@@ -130,19 +163,29 @@ func newTakeoverScheduler(t *testing.T, exec Executor, m Mutex, opts ...CronOpti
 		defer cancel()
 		_ = s.Close(ctx)
 	})
-	return s, base, pc
+	return s, base, pc, recSig
 }
 
 // waitRetryArmed 等接管重试 timer 在注入时钟上完成注册（skip 台账先于
 // gosafe.Go 里的 NewTimer 落地——不先等注册就推进假时钟，timer 会注册在
-// 已推过的时刻上永不触发，测试与异步触发处理竞态）。
+// 已推过的时刻上永不触发，测试与异步触发处理竞态）：只认 watched 信号本体
+// ——不做「条件先行」的快速路径（注册计数在信号滞留队列时可能已满足条件，
+// 快速返回会让合法信号滞留队列，被后续的负向检测误读为递归注册）。
 func waitRetryArmed(t *testing.T, pc *probingClock) {
 	t.Helper()
-	if !waitForCond(2*time.Second, func() bool {
-		return pc.requested(takeoverRetryTTL + takeoverRetryGuard)
-	}) {
-		t.Fatalf("接管重试未走 clock.NewTimer(ttl+guard)（#259 注入时钟）")
+	select {
+	case <-pc.watched:
+		return
+	case <-time.After(2 * time.Second):
+		t.Fatalf("接管重试未走 clock.NewTimer(ttl+guard)（#259 注入时钟）: %v", pc.snapshotDurs())
 	}
+}
+
+// snapshotDurs 返回已记录的 NewTimer 请求时长（失败诊断用）。
+func (c *probingClock) snapshotDurs() []time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Duration(nil), c.durs...)
 }
 
 // TestFire_TakeoverRetry_FiresAfterTTLGuard 接管重试确定性驱动（#239 +
@@ -152,14 +195,14 @@ func waitRetryArmed(t *testing.T, pc *probingClock) {
 // time.NewTimer 下 FakeClock 推进不生效，只能真实时间硬等 4s。
 func TestFire_TakeoverRetry_FiresAfterTTLGuard(t *testing.T) {
 	probe := newExecProbe()
-	s, clock, pc := newTakeoverScheduler(t, probe.exec, &contendOnceMutex{})
+	s, clock, pc, recSig := newTakeoverScheduler(t, probe.exec, &contendOnceMutex{})
 
 	if err := s.Reconcile(context.Background(), []Plan{{ID: "t1", Spec: "@every 1m", Enabled: true}}); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
 	clock.Advance(time.Minute) // 触发 00:01:00：slot 认领成功，跨实例互斥让位
 
-	recs := waitRecords(t, s, 1)
+	recs := waitRecSig(t, s, recSig, 1)
 	if !recs[0].Skipped || recs[0].Err != nil {
 		t.Fatalf("让位记录应 Skipped 且无错: %+v", recs[0])
 	}
@@ -179,7 +222,7 @@ func TestFire_TakeoverRetry_FiresAfterTTLGuard(t *testing.T) {
 	if calls[0] != "t1@2026-11-11T00:01:00Z" {
 		t.Fatalf("接管重试应执行原触发点, got %q", calls[0])
 	}
-	recs = waitRecords(t, s, 2)
+	recs = waitRecSig(t, s, recSig, 1) // skip 台账已等过，这里等新增的执行台账
 	if recs[1].Skipped {
 		t.Fatalf("重试执行应留非 skip 台账: %+v", recs[1])
 	}
@@ -193,13 +236,13 @@ func TestFire_TakeoverRetry_FiresAfterTTLGuard(t *testing.T) {
 // 租约防重设计对崩溃与正常完成一视同仁。
 func TestFire_TakeoverRetry_AlreadyRanNoRerun(t *testing.T) {
 	probe := newExecProbe()
-	s, clock, pc := newTakeoverScheduler(t, probe.exec, &contendOnceMutex{})
+	s, clock, pc, recSig := newTakeoverScheduler(t, probe.exec, &contendOnceMutex{})
 
 	if err := s.Reconcile(context.Background(), []Plan{{ID: "t1", Spec: "@every 1m", Enabled: true}}); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
 	clock.Advance(time.Minute)
-	if recs := waitRecords(t, s, 1); !recs[0].Skipped {
+	if recs := waitRecSig(t, s, recSig, 1); !recs[0].Skipped {
 		t.Fatalf("让位记录应 Skipped: %+v", recs[0])
 	}
 	waitRetryArmed(t, pc)
@@ -232,7 +275,7 @@ func TestFire_TakeoverRetry_AlreadyRanNoRerun(t *testing.T) {
 // ——接管失败退回「该触发点本档丢失」，由下一轮 @every 或外部补发兜底。
 func TestFire_TakeoverRetry_OnceOnly(t *testing.T) {
 	probe := newExecProbe()
-	s, clock, pc := newTakeoverScheduler(t, probe.exec, &stubMutex{tryErr: ErrLockNotAcquired}) // 恒让位
+	s, clock, pc, recSig := newTakeoverScheduler(t, probe.exec, &stubMutex{tryErr: ErrLockNotAcquired}) // 恒让位
 
 	if err := s.Reconcile(context.Background(), []Plan{{ID: "t1", Spec: "@every 1m", Enabled: true}}); err != nil {
 		t.Fatalf("Reconcile: %v", err)
@@ -241,19 +284,22 @@ func TestFire_TakeoverRetry_OnceOnly(t *testing.T) {
 	waitRetryArmed(t, pc)
 	clock.Advance(takeoverRetryTTL + takeoverRetryGuard) // 重试：仍让位，不再递归
 
-	recs := waitRecords(t, s, 2)
+	recs := waitRecSig(t, s, recSig, 2)
 	for _, rec := range recs {
 		if !rec.Skipped || rec.Trigger != "2026-11-11T00:01:00Z" {
 			t.Fatalf("两次都应是同一触发点的让位记录: %+v", recs)
 		}
 	}
 
-	// 递归重试（若存在）会在 skip 台账 #2 之后随即注册第二个 ttl+guard
-	// timer（fireAttempt 内 recordSkip 先于 scheduleTakeoverRetry）——留出
-	// 注册窗口后断言请求次数仍为 1，钉死一次性（不递归）。
-	waitForCond(200*time.Millisecond, func() bool {
-		return pc.count(takeoverRetryTTL+takeoverRetryGuard) >= 2
-	})
+	// 负向检测（#239 不递归）：递归重试若存在，会在 skip 台账 #2 落地后
+	// 随即注册第二个 ttl+guard timer——watched 即时到达即 bug 现形（快速
+	// 失败）。正确路径没有第二次注册，以短有界窗口收集该「缺失证据」后
+	// 断言注册次数仍为 1。
+	select {
+	case <-pc.watched:
+		t.Fatal("接管重试递归注册了第二个重试 timer（#239 不递归）")
+	case <-time.After(200 * time.Millisecond):
+	}
 	if got := pc.count(takeoverRetryTTL + takeoverRetryGuard); got != 1 {
 		t.Fatalf("接管重试必须一次性（#239 不递归）, ttl+guard timer 注册 %d 次", got)
 	}
@@ -277,14 +323,15 @@ func TestFire_TakeoverRetry_OnceOnly(t *testing.T) {
 // 处理，TTL 后重跑已完成的触发点。
 func TestFire_TakeoverRetry_UnverifiableLedgerAbandons(t *testing.T) {
 	probe := newExecProbe()
-	s, clock, pc := newTakeoverScheduler(t, probe.exec, &contendOnceMutex{},
-		WithLedger(chanLedger{ch: make(chan RunRecord, 8)})) // 只写不查
+	ext := make(chan RunRecord, 8)
+	s, clock, pc, _ := newTakeoverScheduler(t, probe.exec, &contendOnceMutex{},
+		WithLedger(chanLedger{ch: ext})) // 只写不查
 
 	if err := s.Reconcile(context.Background(), []Plan{{ID: "t1", Spec: "@every 1m", Enabled: true}}); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
 	clock.Advance(time.Minute)
-	if recs := waitRecords(t, s, 1); !recs[0].Skipped {
+	if recs := waitRecords(t, s, ext, 1); !recs[0].Skipped {
 		t.Fatalf("让位记录应 Skipped: %+v", recs[0])
 	}
 	waitRetryArmed(t, pc)
@@ -304,14 +351,14 @@ func TestFire_TakeoverRetry_UnverifiableLedgerAbandons(t *testing.T) {
 // （#292）：宁可漏接管一轮（可补发），不可双跑。
 func TestFire_TakeoverRetry_QueryErrorAbandons(t *testing.T) {
 	probe := newExecProbe()
-	led := &queryLedger{queryErr: errors.New("ledger db down")}
-	s, clock, pc := newTakeoverScheduler(t, probe.exec, &contendOnceMutex{}, WithLedger(led))
+	led := &queryLedger{queryErr: errors.New("ledger db down"), recorded: make(chan struct{}, 4)}
+	s, clock, pc, _ := newTakeoverScheduler(t, probe.exec, &contendOnceMutex{}, WithLedger(led))
 
 	if err := s.Reconcile(context.Background(), []Plan{{ID: "t1", Spec: "@every 1m", Enabled: true}}); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
 	clock.Advance(time.Minute)
-	waitRecords(t, s, 1)
+	waitRecSig(t, s, led.recorded, 1)
 	waitRetryArmed(t, pc)
 
 	clock.Advance(takeoverRetryTTL + takeoverRetryGuard)
@@ -327,7 +374,7 @@ func TestFire_TakeoverRetry_QueryErrorAbandons(t *testing.T) {
 // 外置台账报告该触发点已执行 ⇒ 接管重试放弃，不双跑。
 func TestFire_TakeoverRetry_ExternalLedgerAlreadyRanNoRerun(t *testing.T) {
 	probe := newExecProbe()
-	led := &queryLedger{}
+	led := &queryLedger{recorded: make(chan struct{}, 4)}
 	now := testEpoch().Add(time.Minute)
 	led.Record(context.Background(), RunRecord{
 		PlanID:    "t1",
@@ -336,13 +383,14 @@ func TestFire_TakeoverRetry_ExternalLedgerAlreadyRanNoRerun(t *testing.T) {
 		StartedAt: now,
 		EndedAt:   now,
 	})
-	s, clock, pc := newTakeoverScheduler(t, probe.exec, &contendOnceMutex{}, WithLedger(led))
+	<-led.recorded // 消费预置记录的信号，后续只等本实例的 skip 台账
+	s, clock, pc, _ := newTakeoverScheduler(t, probe.exec, &contendOnceMutex{}, WithLedger(led))
 
 	if err := s.Reconcile(context.Background(), []Plan{{ID: "t1", Spec: "@every 1m", Enabled: true}}); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
 	clock.Advance(time.Minute)
-	waitRecords(t, s, 1) // 本实例只有 skip 台账（他实例的执行不在 MemLedger）
+	waitRecSig(t, s, led.recorded, 1) // 本实例只有 skip 台账（他实例的执行不在 MemLedger）
 	waitRetryArmed(t, pc)
 
 	clock.Advance(takeoverRetryTTL + takeoverRetryGuard)
@@ -358,8 +406,13 @@ func TestFire_TakeoverRetry_ExternalLedgerAlreadyRanNoRerun(t *testing.T) {
 // B 的本进程 MemLedger 没有 A 的记录（旧实现据此判定「未执行」⇒ 双跑）；
 // 共享的可查询台账报告该触发点已执行 ⇒ B 放弃接管，全场景恰好一次执行。
 func TestMultiInstance_TakeoverRetry_SharedLedgerPreventsDoubleRun(t *testing.T) {
-	clock := local.NewFakeClock(testEpoch())
-	sharedMutex := NewLocalMutex(clock)
+	base := local.NewFakeClock(testEpoch())
+	pc := &probingClock{
+		Clock:   base,
+		watch:   takeoverRetryTTL + takeoverRetryGuard,
+		watched: make(chan struct{}, 1),
+	}
+	sharedMutex := NewLocalMutex(pc)
 	led := &queryLedger{}
 	var execCount atomic.Int64
 	exec := func(_ context.Context, _, _ string) error {
@@ -369,7 +422,7 @@ func TestMultiInstance_TakeoverRetry_SharedLedgerPreventsDoubleRun(t *testing.T)
 	budget := RetryBudget{Attempts: 1, Timeout: time.Second, Slack: time.Second}
 	newInst := func(name string) *Scheduler {
 		return New(exec,
-			WithClock(clock),
+			WithClock(pc),
 			WithMutex(sharedMutex),
 			WithLedger(led),
 			WithRetryBudget(budget),
@@ -391,10 +444,17 @@ func TestMultiInstance_TakeoverRetry_SharedLedgerPreventsDoubleRun(t *testing.T)
 	if err := s2.Reconcile(context.Background(), plans); err != nil {
 		t.Fatalf("s2 Reconcile: %v", err)
 	}
-	clock.Advance(10 * time.Minute) // 两实例同刻触发同一 slot
-
-	if !waitForCond(3*time.Second, func() bool { return len(led.records()) >= 2 }) {
-		t.Fatalf("双实例台账未落地: %+v", led.records())
+	// 等双实例台账落地的信号通道先于推进挂上（Record 每条发一个信号：
+	// A 执行 + B 让位 = 2 个），信号驱动 select 超时——超时只出现在失败路径。
+	led.recorded = make(chan struct{}, 4)
+	recSig := led.recorded
+	base.Advance(10 * time.Minute) // 两实例同刻触发同一 slot
+	for n := 0; n < 2; n++ {
+		select {
+		case <-recSig:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("双实例台账未落地: %+v", led.records())
+		}
 	}
 	recs := led.records()
 	var executed, skipped int
@@ -413,8 +473,25 @@ func TestMultiInstance_TakeoverRetry_SharedLedgerPreventsDoubleRun(t *testing.T)
 	}
 
 	// 让位方在 TTL+guard 后的接管重试：共享台账已有 A 的执行记录 ⇒ 放弃。
-	clock.Advance(takeoverRetryTTL + takeoverRetryGuard)
-	time.Sleep(100 * time.Millisecond)
+	// 先等重试 timer 注册（advance 不先于注册），挂上 Ran 查询信号钩子后
+	// 推进——放弃路径本身无台账/执行副作用，onRan 是「核验已发生」的唯一
+	// 观测面；不等到核验就断言会让测试对「重试根本没跑」的形态空过。
+	waitRetryArmed(t, pc)
+	ranQueried := make(chan struct{}, 1)
+	led.mu.Lock()
+	led.onRan = func() {
+		select {
+		case ranQueried <- struct{}{}:
+		default:
+		}
+	}
+	led.mu.Unlock()
+	base.Advance(takeoverRetryTTL + takeoverRetryGuard)
+	select {
+	case <-ranQueried:
+	case <-time.After(3 * time.Second):
+		t.Fatal("接管重试未触发防双跑核验（重试 timer 未注册或未到期）")
+	}
 	if got := execCount.Load(); got != 1 {
 		t.Fatalf("接管重试双跑：execCount = %d, want 1（#292 台账核验失效）", got)
 	}

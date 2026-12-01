@@ -95,18 +95,24 @@ func TestScheduler_Wake_StopsAbandonedTimer(t *testing.T) {
 	go func() { errCh <- s.Start(ctx) }()
 
 	// 等 run 循环注册第一轮等待
-	if !waitFor(t, 2*time.Second, func() bool { return cc.newTimers.Load() >= 1 }) {
+	if !waitCondTrue(t, 2*time.Second, func() bool { return cc.newTimers.Load() >= 1 }) {
 		t.Fatal("run 循环未注册等待 timer")
 	}
 
-	// 两次 wake：每次重算都必须 Stop 旧 timer 再注册新 timer
+	// 两次 wake：每次重算都必须 Stop 旧 timer 再注册新 timer。两次 Schedule
+	// 之间用 newTimers>=2 做屏障：notify 的 wake 通道容量 1，第二个 notify
+	// 落在第一个被消费之前会被合并丢弃（快节奏下不真等就会发生）——串行化
+	// 保证每次注册/重算各自被观测到。
 	if err := s.Schedule("@every 2h", nop); err != nil {
 		t.Fatal(err)
+	}
+	if !waitCondTrue(t, 2*time.Second, func() bool { return cc.newTimers.Load() >= 2 }) {
+		t.Fatalf("第一次 wake 重算未发生: newTimers=%d", cc.newTimers.Load())
 	}
 	if err := s.Schedule("@every 3h", nop); err != nil {
 		t.Fatal(err)
 	}
-	if !waitFor(t, 2*time.Second, func() bool { return cc.newTimers.Load() >= 3 }) {
+	if !waitCondTrue(t, 2*time.Second, func() bool { return cc.newTimers.Load() >= 3 }) {
 		t.Fatalf("wake 重算未触发 NewTimer 复用（#174）: newTimers=%d",
 			cc.newTimers.Load())
 	}

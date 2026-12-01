@@ -3,6 +3,7 @@ package cron
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -71,6 +72,34 @@ func newTestScheduler(t *testing.T, exec Executor, opts ...CronOption) (*Schedul
 	return s, clock
 }
 
+// recordLedger 是测试旁路台账：Record 转发给内嵌 Ledger 并把记录镜像进
+// recCh（cap-1，满则丢镜像——台账本身照常写满不阻塞生产路径），waitRecords
+// 据此信号驱动等台账落地，替代轮询真睡。
+type recordLedger struct {
+	Ledger
+	recCh chan RunRecord
+}
+
+func (l recordLedger) Record(ctx context.Context, rec RunRecord) {
+	if l.Ledger != nil {
+		l.Ledger.Record(ctx, rec)
+	}
+	select {
+	case l.recCh <- rec:
+	default:
+	}
+}
+
+// newRecordScheduler 构造带台账旁路信道的假时钟调度器：返回值比
+// newTestScheduler 多一个 recordCh（每条台账记录恰好一个镜像信号）。
+func newRecordScheduler(t *testing.T, exec Executor, opts ...CronOption) (*Scheduler, *local.FakeClock, <-chan RunRecord) {
+	t.Helper()
+	recCh := make(chan RunRecord, 4)
+	l := recordLedger{recCh: recCh}
+	s, clock := newTestScheduler(t, exec, append([]CronOption{WithLedger(l)}, opts...)...)
+	return s, clock, recCh
+}
+
 // waitCalls 从执行信道收 n 个调用（超时即失败）。
 func waitCalls(t *testing.T, ch <-chan string, n int) []string {
 	t.Helper()
@@ -87,20 +116,48 @@ func waitCalls(t *testing.T, ch <-chan string, n int) []string {
 	return out
 }
 
-// waitRecords 等台账积累到 n 条（超时即失败）。
-func waitRecords(t *testing.T, s *Scheduler, n int) []RunRecord {
+// waitRecords 等台账积累到 n 条：台账记录经旁路信道计数（recordCh 由
+// recordLedger 双写），select 超时——超时只出现在失败路径，不轮询不真睡。
+// 返回时的台账快照即断言面（条数由本函数保证）。
+func waitRecords(t *testing.T, s *Scheduler, recordCh <-chan RunRecord, n int) []RunRecord {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		recs := s.RunHistory("")
-		if len(recs) >= n {
-			return recs
+	for i := 0; i < n; i++ {
+		select {
+		case <-recordCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timeout: 等 %d 条台账, got %d", n, len(s.RunHistory("")))
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timeout: 等 %d 条台账, got %d", n, len(recs))
-		}
-		time.Sleep(5 * time.Millisecond)
 	}
+	return s.RunHistory("")
+}
+
+// waitRecSig 等台账积累到 n 条（信号版）：信号来自测试台账替身的每次
+// Record（chan struct{}），语义与 waitRecords 一致——超时只出现在失败路径。
+func waitRecSig(t *testing.T, s *Scheduler, sig <-chan struct{}, n int) []RunRecord {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		select {
+		case <-sig:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timeout: 等 %d 条台账, got %d", n, len(s.RunHistory("")))
+		}
+	}
+	return s.RunHistory("")
+}
+
+// waitCondTrue 轮询等待纯内部状态（无可观测信道的白盒面，如 NewTimer 计数
+// 读数）：带 deadline 的快速检查循环，间隔用 runtime.Gosched 而非 sleep，
+// 超时即失败。仅用于亚毫秒级登记窗口。
+func waitCondTrue(t *testing.T, timeout time.Duration, cond func() bool) bool {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return true
+		}
+		runtime.Gosched()
+	}
+	return cond()
 }
 
 // TestNew_NilExecutorPanics 构造期 fail-fast（#97 同哲学）。
@@ -117,7 +174,7 @@ func TestNew_NilExecutorPanics(t *testing.T) {
 // RFC3339（秒精度），与互斥键/台账键同源。
 func TestReconcile_FiresAndTriggerString(t *testing.T) {
 	probe := newExecProbe()
-	s, clock := newTestScheduler(t, probe.exec)
+	s, clock, recCh := newRecordScheduler(t, probe.exec)
 	if err := s.Reconcile(context.Background(), []Plan{
 		{ID: "t1", Spec: "@every 1m", Fingerprint: "fp1", Enabled: true},
 	}); err != nil {
@@ -128,7 +185,7 @@ func TestReconcile_FiresAndTriggerString(t *testing.T) {
 	if got[0] != "t1@2026-11-11T00:01:00Z" {
 		t.Fatalf("触发串不符: %q", got[0])
 	}
-	recs := waitRecords(t, s, 1)
+	recs := waitRecords(t, s, recCh, 1)
 	if recs[0].PlanID != "t1" || recs[0].Trigger != "2026-11-11T00:01:00Z" ||
 		recs[0].Skipped || recs[0].Err != nil || recs[0].Instance != "test" {
 		t.Fatalf("台账记录不符: %+v", recs[0])
@@ -317,7 +374,13 @@ func TestUpsertAndRemove(t *testing.T) {
 func TestFire_LedgerFanOut(t *testing.T) {
 	probe := newExecProbe()
 	ext := make(chan RunRecord, 4)
-	s, clock := newTestScheduler(t, probe.exec, WithLedger(chanLedger{ch: ext}))
+	recCh := make(chan RunRecord, 4)
+	// recordLedger 包住外置台账双写镜像：ext 收原记录（外置面断言）、
+	// recCh 收落地信号（waitRecords 的等待面）。
+	s, clock := newTestScheduler(t, probe.exec, WithLedger(recordLedger{
+		Ledger: chanLedger{ch: ext},
+		recCh:  recCh,
+	}))
 	if err := s.Reconcile(context.Background(), []Plan{{ID: "t1", Spec: "@every 1m", Enabled: true}}); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
@@ -331,7 +394,7 @@ func TestFire_LedgerFanOut(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("外置台账未收到记录")
 	}
-	if recs := waitRecords(t, s, 1); len(recs) != 1 {
+	if recs := waitRecords(t, s, recCh, 1); len(recs) != 1 {
 		t.Fatalf("内置台账应 1 条, got %d", len(recs))
 	}
 }
@@ -343,14 +406,14 @@ func TestFire_ExecutorPanicRecorded(t *testing.T) {
 	probe.panics = true
 	// #292：执行预算默认会重试（FakeClock 下退避 timer 需手动推进），本测试
 	// 只钉 panic 收编，Attempts=1 让失败立刻落台账。
-	s, clock := newTestScheduler(t, probe.exec,
+	s, clock, recCh := newRecordScheduler(t, probe.exec,
 		WithRetryBudget(RetryBudget{Attempts: 1, Timeout: time.Second, Slack: time.Second}))
 	if err := s.Reconcile(context.Background(), []Plan{{ID: "t1", Spec: "@every 1m", Enabled: true}}); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
 	clock.Advance(time.Minute)
 	waitCalls(t, probe.ch, 1)
-	recs := waitRecords(t, s, 1)
+	recs := waitRecords(t, s, recCh, 1)
 	if recs[0].Skipped || recs[0].Err == nil || !strings.Contains(recs[0].Err.Error(), "panic") {
 		t.Fatalf("panic 应收编为失败记录: %+v", recs[0])
 	}
@@ -363,12 +426,12 @@ func TestFire_ExecutorPanicRecorded(t *testing.T) {
 // 记台账（Skipped，Err=nil），不是任务失败。
 func TestFire_MutexContentionSkip(t *testing.T) {
 	probe := newExecProbe()
-	s, clock := newTestScheduler(t, probe.exec, WithMutex(&stubMutex{tryErr: ErrLockNotAcquired}))
+	s, clock, recCh := newRecordScheduler(t, probe.exec, WithMutex(&stubMutex{tryErr: ErrLockNotAcquired}))
 	if err := s.Reconcile(context.Background(), []Plan{{ID: "t1", Spec: "@every 1m", Enabled: true}}); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
 	clock.Advance(time.Minute)
-	recs := waitRecords(t, s, 1)
+	recs := waitRecords(t, s, recCh, 1)
 	if !recs[0].Skipped || recs[0].Err != nil {
 		t.Fatalf("让位记录应 Skipped 且无错: %+v", recs[0])
 	}
@@ -384,12 +447,12 @@ func TestFire_MutexContentionSkip(t *testing.T) {
 func TestFire_MutexInfraFailureSkip(t *testing.T) {
 	probe := newExecProbe()
 	infraErr := errors.New("redis down")
-	s, clock := newTestScheduler(t, probe.exec, WithMutex(&stubMutex{tryErr: infraErr}))
+	s, clock, recCh := newRecordScheduler(t, probe.exec, WithMutex(&stubMutex{tryErr: infraErr}))
 	if err := s.Reconcile(context.Background(), []Plan{{ID: "t1", Spec: "@every 1m", Enabled: true}}); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
 	clock.Advance(time.Minute)
-	recs := waitRecords(t, s, 1)
+	recs := waitRecords(t, s, recCh, 1)
 	if !recs[0].Skipped || !errors.Is(recs[0].Err, infraErr) {
 		t.Fatalf("设施故障应 Skipped+Err 留痕: %+v", recs[0])
 	}
@@ -475,45 +538,68 @@ func TestStartReconcile_SweepBeforeFirstList(t *testing.T) {
 	probe := newExecProbe()
 	var mu sync.Mutex
 	var order []string
+	// sweep/list 每次被调用各发一个事件信号（cap-1 不阻塞）：等待面从
+	// 「轮询 order 长度 + 真睡」换成信号驱动的 select 超时。
+	evCh := make(chan struct{}, 4)
+	notifyEv := func() {
+		select {
+		case evCh <- struct{}{}:
+		default:
+		}
+	}
 	sweep := func(_ context.Context) (int, error) {
 		mu.Lock()
-		defer mu.Unlock()
 		order = append(order, "sweep")
+		mu.Unlock()
+		notifyEv()
 		return 3, nil
 	}
 	listFn := func() ([]Plan, error) {
 		mu.Lock()
-		defer mu.Unlock()
 		order = append(order, "list")
+		mu.Unlock()
+		notifyEv()
 		return nil, nil
 	}
-	s, clock := newTestScheduler(t, probe.exec, WithStaleSweep(sweep))
+	s, clock, _ := newRecordScheduler(t, probe.exec, WithStaleSweep(sweep))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	errCh := make(chan error, 1)
 	go func() { errCh <- s.StartReconcile(ctx, time.Minute, listFn) }()
 
-	// 等首轮（sweep+list）完成后补两个 tick，确认 sweep 不重复。
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		mu.Lock()
-		n := len(order)
-		mu.Unlock()
-		if n >= 2 {
-			break
+	// 等首轮（sweep+list）完成：恰两个事件信号。
+	timer := time.After(3 * time.Second)
+	for n := 0; n < 2; n++ {
+		select {
+		case <-evCh:
+		case <-timer:
+			mu.Lock()
+			got := append([]string(nil), order...)
+			mu.Unlock()
+			t.Fatalf("首轮未完成: order=%v", got)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("首轮未完成: order=%v", order)
-		}
-		time.Sleep(5 * time.Millisecond)
 	}
+	// 两个周期 tick：每个 tick 一次对账（listFn，无 sweep）——等到各自的
+	// list 信号即该轮收敛完成，再进行下一轮。每档给短窗再推下一档：interval
+	// timer 的注册可能晚于某次推进（该档落空），持续推进保证驱动到下一次
+	// list；超时上界只出现在失败路径。
 	for range 2 {
-		clock.Advance(time.Minute)
-		time.Sleep(20 * time.Millisecond)
+		deadlineCh := time.After(3 * time.Second)
+		ticked := false
+		for !ticked {
+			clock.Advance(time.Minute)
+			select {
+			case <-evCh:
+				ticked = true
+			case <-time.After(100 * time.Millisecond):
+				// 本档未见 list：timer 注册晚于推进，推下一档
+			case <-deadlineCh:
+				t.Fatal("周期对账未发生")
+			}
+		}
 	}
 	mu.Lock()
-	defer mu.Unlock()
 	if len(order) < 2 || order[0] != "sweep" || order[1] != "list" {
 		t.Fatalf("清扫必须先于首次对账: order=%v", order)
 	}
@@ -523,17 +609,17 @@ func TestStartReconcile_SweepBeforeFirstList(t *testing.T) {
 			sweeps++
 		}
 	}
+	mu.Unlock()
 	if sweeps != 1 {
 		t.Fatalf("启动清扫只跑一次, got %d", sweeps)
 	}
-	_ = errCh
+	cancel()
 }
 
 // TestStartReconcile_PeriodicConvergence 周期对账收敛：listFn 期望集变化
 // 被增量装配（新计划随后触发）。
 func TestStartReconcile_PeriodicConvergence(t *testing.T) {
 	probe := newExecProbe()
-	s, clock := newTestScheduler(t, probe.exec)
 	var calls atomic.Int64
 	listFn := func() ([]Plan, error) {
 		n := calls.Add(1)
@@ -545,29 +631,52 @@ func TestStartReconcile_PeriodicConvergence(t *testing.T) {
 			{ID: "t2", Spec: "@every 1m", Fingerprint: "fp1", Enabled: true},
 		}, nil
 	}
+	s, clock := newTestScheduler(t, probe.exec)
+	// listFn 每次被调用都发信号（cap-1 不阻塞）
+	listCalls := make(chan struct{}, 4)
+	wrapped := func() ([]Plan, error) {
+		plans, err := listFn()
+		select {
+		case listCalls <- struct{}{}:
+		default:
+		}
+		return plans, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go func() { _ = s.StartReconcile(ctx, time.Minute, listFn) }()
+	errCh := make(chan error, 1)
+	go func() { errCh <- s.StartReconcile(ctx, time.Minute, wrapped) }()
 
-	// 推进假时钟直到第二轮对账发生（补推容忍调度协程注册时钟等待的时差）。
-	deadline := time.Now().Add(2 * time.Second)
+	// 推进假时钟直到第二轮对账发生：信号取自 listFn 的真实调用。每档给
+	// 短窗再推下一档——对账 goroutine 的 interval timer 注册可能晚于某次
+	// 推进（该档推进落空），持续推进保证总能驱动到下一次 list；超时上界
+	// 只出现在失败路径。
+	deadlineCh := time.After(3 * time.Second)
 	for calls.Load() < 2 {
-		if time.Now().After(deadline) {
+		clock.Advance(time.Minute)
+		select {
+		case <-listCalls:
+		case <-time.After(100 * time.Millisecond):
+			// 本档未见 list：timer 注册晚于推进，推下一档
+		case <-deadlineCh:
 			t.Fatalf("第二轮对账未发生, calls=%d", calls.Load())
 		}
-		clock.Advance(time.Minute)
-		time.Sleep(10 * time.Millisecond)
 	}
-	clock.Advance(time.Minute) // t2 装配后的触发点
-	deadlineCh := time.After(3 * time.Second)
+	// 第二轮 Reconcile（装 t2）在 listFn 返回后同步执行；推进到 t2 真实触发
+	// 为止（安装与其触发点计算在另一 goroutine，select 不能久等——每档给
+	// 短窗再推下一档，超时上界只出现在失败路径）。
+	t2Deadline := time.After(3 * time.Second)
 	sawT2 := false
 	for !sawT2 {
+		clock.Advance(time.Minute)
 		select {
 		case got := <-probe.ch:
 			if strings.HasPrefix(got, "t2@") {
 				sawT2 = true
 			}
-		case <-deadlineCh:
+		case <-time.After(100 * time.Millisecond):
+			// 本档未见触发：装配/注册在另一 goroutine，推下一档再观测
+		case <-t2Deadline:
 			t.Fatal("周期对账新装的 t2 未触发")
 		}
 	}
@@ -580,25 +689,34 @@ func TestStartReconcile_ListErrorResilient(t *testing.T) {
 	s, clock := newTestScheduler(t, probe.exec)
 	var calls atomic.Int64
 	listFn := func() ([]Plan, error) {
-		if calls.Add(1) == 1 {
+		n := calls.Add(1)
+		if n == 1 {
 			return nil, errors.New("db down")
 		}
 		return []Plan{{ID: "t1", Spec: "@every 1m", Enabled: true}}, nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go func() { _ = s.StartReconcile(ctx, time.Minute, listFn) }()
+	errCh := make(chan error, 1)
+	go func() { errCh <- s.StartReconcile(ctx, time.Minute, listFn) }()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for calls.Load() < 2 {
-		if time.Now().After(deadline) {
+	// 推进假时钟直到第二轮对账装配的 t1 真实触发（装配在另一 goroutine，
+	// 每档给短窗再推下一档，超时上界只出现在失败路径）。
+	deadlineCh := time.After(3 * time.Second)
+	fired := false
+	for !fired {
+		clock.Advance(time.Minute)
+		select {
+		case got := <-probe.ch:
+			if strings.HasPrefix(got, "t1@") {
+				fired = true
+			}
+		case <-time.After(100 * time.Millisecond):
+			// 本档未见触发：装配/注册在另一 goroutine，推下一档再观测
+		case <-deadlineCh:
 			t.Fatal("listFn 失败后循环应继续")
 		}
-		clock.Advance(time.Minute)
-		time.Sleep(10 * time.Millisecond)
 	}
-	clock.Advance(time.Minute)
-	waitCalls(t, probe.ch, 1) // 第二轮装配的计划照常触发
 }
 
 // TestStartReconcile_CancelReturnsCtxErr ctx 取消 ⇒ 停机返回 ctx.Err()，
