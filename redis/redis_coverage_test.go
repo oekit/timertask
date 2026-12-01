@@ -65,13 +65,32 @@ func TestRedisBackend_Start_RunsThenStops(t *testing.T) {
 	b := NewRedisBackend("test", c, func(ctx context.Context, t *timertask.Task) error { return nil },
 		timertask.WithWorkers(1),
 	)
+	assigned := make(chan struct{}, 1)
+	hbKey := b.shardManager.heartbeatKey()
+	c.AddHook(&redisCmdHook{
+		after: func(cmd goredis.Cmder, err error) {
+			if err != nil || cmd.Name() != "zrange" {
+				return
+			}
+			args := cmd.Args()
+			if len(args) >= 2 && args[1] == hbKey {
+				signalChan(assigned)
+			}
+		},
+	})
+
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	startErr := make(chan error, 1)
 	go func() { startErr <- b.Start(ctx) }()
 
-	// Let the goroutines spin up.
-	time.Sleep(100 * time.Millisecond)
+	// 等 StartAssign 的初始心跳+分片分配完成，证明后台 goroutine 已就位。
+	select {
+	case <-assigned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial shard assign did not run within 5s")
+	}
 
 	cancel()
 
