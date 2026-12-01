@@ -1,3 +1,7 @@
+## [v0.5.15] — 2026-12-01
+
+- refactor(local): FakeClock 组合 clocktest 单源——测试债 foundation 第二拍 B 路径（pkg#635 迁移计划 §1-B）：waiter/Advance 同步唤醒逻辑收编 pkg/timex/clocktest（Advance 同步投递/Stop 摘除零泄漏语义单源），本类型只保留 v0.5.x 接口面（Clock/Timer 接口、NewTimer 返回本包 Timer、C() 方法形态）——**无 breaking**，cron/redis 测试与生产注入零改动；白盒等待者堆积断言改 clocktest.Pending() 计数。pkg 地板 v0.65.0→v0.66.0（clocktest Pending 面）。下一 minor 公告：local.Clock 归一 timex.Clock（BREAKING 进 BOM 索引，pkg#635 迁移计划预留）。
+
 ## [v0.5.14] — 2026-11-30
 
 - - refactor: internal/gosafe 实现体委托 pkg/gosafe 单源（pkg#628 消费方迁移）+ cron.ErrLockNotAcquired 改 pkg/distlock 哨兵别名（errors.Is 跨面直接成立，映射示例退役）；pkg 地板追平 v0.65.0（timertask#323/#324 载体，2026-11-30 深挖审计）。
