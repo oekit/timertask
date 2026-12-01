@@ -195,8 +195,18 @@ func TestRequeueLeasesOnShutdown_HasDeadline(t *testing.T) {
 func TestProcessTask_RenewJoin_BoundedOnBlackhole(t *testing.T) {
 	withShortBestEffort(t) // 收尾 Ack 同样限时，避免它的 5s 窗口污染计时
 	client := newBlackholeClient(t)
+	renewStarted := make(chan struct{}, 1)
+	client.AddHook(&redisCmdHook{
+		before: func(cmd goredis.Cmder) {
+			if cmd.Name() == "zadd" {
+				signalChan(renewStarted)
+			}
+		},
+	})
+	handlerEntered := make(chan struct{}, 1)
 	release := make(chan struct{})
 	b := NewRedisBackend("blk", client, func(ctx context.Context, t *timertask.Task) error {
+		signalChan(handlerEntered)
 		<-release
 		return nil
 	}, timertask.WithAtLeastOnce(600*time.Millisecond))
@@ -207,8 +217,17 @@ func TestProcessTask_RenewJoin_BoundedOnBlackhole(t *testing.T) {
 		close(done)
 	}()
 
-	// 等首个续租 tick（200ms）发出并卡进续租写，再放行 handler
-	time.Sleep(500 * time.Millisecond)
+	// 等首个续租 tick（200ms）发出 ZADD 卡进黑洞且 handler 已进入，再放行 handler
+	select {
+	case <-renewStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("renew ZADD did not fire within 5s")
+	}
+	select {
+	case <-handlerEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not enter within 5s")
+	}
 	close(release)
 
 	select {

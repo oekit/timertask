@@ -42,19 +42,24 @@ func TestAtLeastOnce_InterruptDuringRetry_KeepsLease(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go func() { _ = b.Start(ctx) }()
+	startDone := make(chan error, 1)
+	go func() { startDone <- b.Start(ctx) }()
 
 	// 等 handler 第一次失败、进入重试等待
 	select {
 	case <-entered:
-	case <-time.After(3 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("handler not called")
 	}
-	time.Sleep(200 * time.Millisecond) // 确保已进重试窗口
+	time.Sleep(200 * time.Millisecond) // 真·时间依赖：等 worker 退出 handler 并落入 RunWithRetry 退避 select 窗口（无进入退避前的观测钩子）
 
-	// 中断：ctx 取消 → processTask 在重试窗口内 return
+	// 中断：ctx 取消 → processTask 在重试窗口内 return，等 Start 排空 workerWG 即 defer 里的 Ack 路径已跑完
 	cancel()
-	time.Sleep(500 * time.Millisecond) // 等 defer 里的 Ack 跑完
+	select {
+	case <-startDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not return after cancel")
+	}
 
 	pkey := b.processingKey()
 	leased, err := client.ZCard(context.Background(), pkey).Result()
@@ -75,39 +80,44 @@ func TestAtLeastOnce_InterruptDuringRetry_TaskComesBack(t *testing.T) {
 	client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
 
+	now := time.Unix(1700000000, 0)
+	fake := newSyncClock(now)
 	entered := make(chan struct{}, 1)
 	b := NewRedisBackend("rel", client, func(ctx context.Context, task *timertask.Task) error {
-		select {
-		case entered <- struct{}{}:
-		default:
-		}
+		signalChan(entered)
 		return errors.New("handler always fails")
 	},
-		timertask.WithAtLeastOnce(1*time.Second), // 租约 1s 后到期
+		timertask.WithAtLeastOnce(1*time.Second), // 短租补偿按 2s 计，用假时钟推进到期
 		timertask.WithRetry(5, time.Hour),
+		timertask.WithClock(fake),
 	)
 
-	task := &timertask.Task{ID: "interrupt-2", EndTime: time.Now().Unix() - 1, MaxRetry: 5}
+	task := &timertask.Task{ID: "interrupt-2", EndTime: now.Unix() - 1, MaxRetry: 5}
 	if err := b.Send(context.Background(), task); err != nil {
 		t.Fatal(err)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go func() { _ = b.Start(ctx) }()
+	startDone := make(chan error, 1)
+	go func() { startDone <- b.Start(ctx) }()
 
 	select {
 	case <-entered:
-	case <-time.After(3 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("handler not called")
 	}
-	time.Sleep(200 * time.Millisecond)
-	cancel() // 中断：停在重试窗口里
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(200 * time.Millisecond) // 真·时间依赖：等 worker 退出 handler 并落入 RunWithRetry 退避 select 窗口（无进入退避前的观测钩子）
+	cancel()                           // 中断：停在重试窗口里
+	select {
+	case <-startDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not return after cancel")
+	}
 
-	// 等租约到期（visibilityTimeout=1s，从 claim 起算），再由回扫捡回重投
+	// 推进假时钟越过租约到期时间（短租补偿 2s），再由回扫捡回重投
 	// ⇒ 任务回到分片 ZSet（可被再次消费）。
-	time.Sleep(1500 * time.Millisecond)
+	fake.Advance(3 * time.Second)
 	b.reapExpiredLeases(context.Background())
 
 	n, err := client.ZCard(context.Background(), b.processingKey()).Result()
