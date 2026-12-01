@@ -47,17 +47,6 @@ func (c *probingClock) NewTimer(d time.Duration) *timex.Timer {
 	return tm
 }
 
-func (c *probingClock) requested(d time.Duration) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, got := range c.durs {
-		if got == d {
-			return true
-		}
-	}
-	return false
-}
-
 func (c *probingClock) count(d time.Duration) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -180,8 +169,8 @@ func newTakeoverScheduler(t *testing.T, exec Executor, m Mutex, opts ...CronOpti
 // waitRetryArmed 等接管重试 timer 在注入时钟上完成注册（skip 台账先于
 // gosafe.Go 里的 NewTimer 落地——不先等注册就推进假时钟，timer 会注册在
 // 已推过的时刻上永不触发，测试与异步触发处理竞态）：只认 watched 信号本体
-// ——不做「条件先行」的快速路径（requested 计数可能在信号滞留队列时已为
-// 真，快速返回会让合法信号滞留，被后续的负向检测误读为递归注册）。
+// ——不做「条件先行」的快速路径（注册计数在信号滞留队列时可能已满足条件，
+// 快速返回会让合法信号滞留队列，被后续的负向检测误读为递归注册）。
 func waitRetryArmed(t *testing.T, pc *probingClock) {
 	t.Helper()
 	select {

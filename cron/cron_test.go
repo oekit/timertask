@@ -145,39 +145,6 @@ func waitRecSig(t *testing.T, s *Scheduler, sig <-chan struct{}, n int) []RunRec
 	return s.RunHistory("")
 }
 
-// condSignal 返回（ch, notify）：notify 在条件可能满足时调用（幂等，cap-1
-// 缓冲不阻塞发送方）。
-func condSignal() (chan struct{}, func()) {
-	ch := make(chan struct{}, 1)
-	return ch, func() {
-		select {
-		case ch <- struct{}{}:
-		default:
-		}
-	}
-}
-
-// waitCond 确定性等待条件成立：信号驱动的 select 超时（超时只出现在失败
-// 路径），用于等待「条件未满足时的信号 + 满足时零等待」的内部状态面。
-func waitCond(t *testing.T, timeout time.Duration, ch <-chan struct{}, cond func() bool) {
-	t.Helper()
-	if cond() {
-		return
-	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ch:
-			if cond() {
-				return
-			}
-		case <-timer.C:
-			t.Fatal("timeout waiting for condition")
-		}
-	}
-}
-
 // waitCondTrue 轮询等待纯内部状态（无可观测信道的白盒面，如 NewTimer 计数
 // 读数）：带 deadline 的快速检查循环，间隔用 runtime.Gosched 而非 sleep，
 // 超时即失败。仅用于亚毫秒级登记窗口。
