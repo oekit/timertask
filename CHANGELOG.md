@@ -1,3 +1,9 @@
+## [v0.6.2] — 2026-12-02
+
+- fix(scheduler): `run()` 时钟漂移 TOCTOU 真修（#348 压测定位）——读 now→NewTimer 注册之间假时钟被 Advance 推进时，timer 到期点漂移到 next+drift，Advance 不再唤醒（CI 实测 flake：TestReconcile_FingerprintChangeReinstalls 负断言偶发红；GOMAXPROCS=2 修复前 50 次内必现）。修：以注册前一刻 regAt 算 wait，注册后复核漂移（越过 next 或漂移>1ms 即 Stop 重算）；修复后 100 次全绿。同 PR 携带主仓 sleep 燃尽（19→18+1 C 类，pkg#635 第二拍收官）。
+
+关联问题单：pkg#635。
+
 ## [v0.6.1] — 2026-12-02
 
 - feat: Task trace 透传槽位（timertask#341 trace 贯穿）——`Task.TraceID` 字段（redis 经 Task JSON 序列化天然跨进程持久化）+ `WithTraceExtractor(fn)`（Send 时从调用方 ctx 抽取落任务；任务显式赋值优先不覆盖）+ `WithTraceBridge(fn)`（执行时回注 handler ctx，触发与执行日志同源贯穿）；`BackendConfig` 导出面同步 +Redis/Local 双后端接线。缺省 nil=零行为零破坏。本包零 trace 依赖（依赖方向：被调度层不引 trace 面——桥由消费方注入，OTel 场景组装 tracing/traceid 的 SpanTraceFromContext/ContextWith）。redis 地板随根同 PR 抬 v0.6.1。

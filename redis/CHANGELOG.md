@@ -2,6 +2,13 @@
 
 由 oekit/timertask v0.2.0 拆分而来（Redis 形态独立成模块）。
 
+## [v0.2.25] — 2026-12-02
+
+- build: 嵌套地板 timertask v0.6.1 → v0.6.2（跟随 v0.6.2 发版，release_train 嵌套 train）——父模块 scheduler TOCTOU 真修（#348）+主仓 sleep 燃尽；redis 零消费 scheduler 面，零迁移。
+
+关联问题单：pkg#635。
+
+
 ## [v0.2.24] — 2026-12-02
 
 - feat: trace 透传接线（timertask#341）——Send 时经 `WithTraceExtractor` 从调用方 ctx 提取落 Task.TraceID（canonicalMember 序列化带 trace_id，跨进程持久化）、processTask 时经 `WithTraceBridge` 回注 handler ctx（租约重投路径同源）。缺省 nil=零行为。嵌套地板 timertask v0.6.0 → v0.6.1（Task.TraceID/ResolveOptions trace 面随根同 PR）。
