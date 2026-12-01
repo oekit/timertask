@@ -1,3 +1,9 @@
+## [redis/v0.2.23] — 2026-12-02
+
+- build(deps): 嵌套地板 timertask v0.5.15 → v0.6.0（跟随 timertask v0.6.0 发版，release_train 嵌套 train）——父模块 local.Clock 归一 timex.Clock 类型别名 BREAKING（pkg#635 测试债 foundation 第三拍兑现）；redis 对父模块仅消费 Handler/TimerTaskOption 面，零迁移，本地 build+-race 全绿验证。
+
+关联问题单：pkg#635。
+
 ## [v0.6.0] — 2026-12-02
 
 - **BREAKING**（refactor）：`local.Clock` 归一为 `timex.Clock`（**类型别名**）——测试债 foundation 第三拍（pkg#635 迁移计划「local.Clock 归一 BREAKING」兑现）：Clock 接口获得 Since/NewTicker 全集；`local.Timer` **接口删除**（改 `*timex.Timer` 具体类型别名）；`Timer.C()` 方法改 `C` 字段（与 stdlib time.Timer 同形）；`SystemClock` 归一 `timex.SystemClock`。`FakeClock` 归一 `clocktest.FakeClock`（能力全集：NewTicker/AdvanceAll/BlockUntil/Since/Reset）。消费方迁移：`.C()` 调用改 `.C` 字段读、`local.Timer` 类型改 `*timex.Timer`、`local.SystemClock{}` 改 `local.SystemClock{}`（别名不变）。cron/redis 测试与调度器全量迁移，-race 绿。pkg 地板 v0.66.0→v0.67.0。
