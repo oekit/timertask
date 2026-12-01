@@ -13,24 +13,43 @@ import (
 // 的 Task 对象——引擎内部持有并只改写自己的副本。
 func TestLocalBackend_Send_DoesNotMutateCallerTask(t *testing.T) {
 	var attempts atomic.Int32
+	exhausted := make(chan struct{}, 1)
 	b := NewLocalBackend(func(ctx context.Context, task *Task) error {
 		attempts.Add(1)
 		return errors.New("always fail")
-	}, WithWorkers(1), WithRetry(2, time.Millisecond))
+	},
+		WithWorkers(1),
+		WithRetry(2, time.Millisecond),
+		WithOnFailure(func(task *Task, err error) {
+			select {
+			case exhausted <- struct{}{}:
+			default:
+			}
+		}),
+	)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	go func() { _ = b.Start(ctx) }()
+	ctx, cancel := context.WithCancel(context.Background())
+	startErr := make(chan error, 1)
+	go func() { startErr <- b.Start(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case <-startErr:
+		case <-time.After(5 * time.Second):
+			t.Error("Start did not return after cancel")
+		}
+	}()
 
 	caller := &Task{ID: "mut-1", EndTime: time.Now().Unix()}
 	if err := b.Send(ctx, caller); err != nil {
 		t.Fatal(err)
 	}
 
-	// 等 3 次尝试全部发生（1 次初始 + 2 次重试；重试会推进引擎副本的 RetryCount）
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && attempts.Load() < 3 {
-		time.Sleep(2 * time.Millisecond)
+	// 等 3 次尝试全部发生并进入 onFailure（1 次初始 + 2 次重试；重试会推进引擎副本的 RetryCount）
+	select {
+	case <-exhausted:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timeout waiting for retries to exhaust, attempts = %d", attempts.Load())
 	}
 	if attempts.Load() != 3 {
 		t.Fatalf("attempts = %d, want 3", attempts.Load())

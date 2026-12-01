@@ -43,7 +43,7 @@ func TestStartReconcile_StopsTimerOnExit(t *testing.T) {
 	go func() { errCh <- s.StartReconcile(ctx, time.Minute, listFn) }()
 
 	// 等首轮对账完成并注册周期等待 timer
-	if !waitForCond(2*time.Second, func() bool { return cc.newTimers.Load() >= 1 }) {
+	if !waitCondTrue(t, 2*time.Second, func() bool { return cc.newTimers.Load() >= 1 }) {
 		t.Fatalf("对账循环未走 clock.NewTimer（#174 可停 timer）: newTimers=%d", cc.newTimers.Load())
 	}
 
@@ -63,17 +63,4 @@ func TestStartReconcile_StopsTimerOnExit(t *testing.T) {
 	if cc.newTimers.Load() < 1 {
 		t.Fatalf("退出路径未 Stop 周期 timer（#174）: stops=%d", cc.newTimers.Load())
 	}
-}
-
-// waitForCond 轮询等待条件成立（cron 包内的独立版本，避免依赖 cron_test.go
-// 的 helper 布局）。
-func waitForCond(d time.Duration, cond func() bool) bool {
-	deadline := time.Now().Add(d)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return true
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	return cond()
 }

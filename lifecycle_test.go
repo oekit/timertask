@@ -41,16 +41,27 @@ func TestStartState_ThreeStates(t *testing.T) {
 // TestDrainWorkers_Drains 排空路径：wg 全部 Done 后返回 true。
 func TestDrainWorkers_Drains(t *testing.T) {
 	var wg sync.WaitGroup
+	release := make(chan struct{})
 	wg.Add(2)
 	for range 2 {
 		go func() {
 			defer wg.Done()
-			time.Sleep(10 * time.Millisecond)
+			<-release
 		}()
 	}
+	drained := make(chan bool, 1)
 	start := time.Now()
-	if !DrainWorkers(&wg, 5*time.Second) {
-		t.Fatal("wg 排空应返回 true")
+	go func() {
+		drained <- DrainWorkers(&wg, 5*time.Second)
+	}()
+	close(release)
+	select {
+	case ok := <-drained:
+		if !ok {
+			t.Fatal("wg 排空应返回 true")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("DrainWorkers 未在排空后返回")
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("排空后应立即返回, took %v", elapsed)

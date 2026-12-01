@@ -3,6 +3,7 @@ package local
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,16 +12,50 @@ import (
 // testStart 是测试用的固定起点（UTC，整秒对齐）。
 var testStart = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
-// waitFor 等待条件成立（最多 timeout）。用于等待内部状态变化，
-// 不用于等待「触发点到达」——触发点由假时钟驱动，完全确定性。
-func waitFor(t *testing.T, timeout time.Duration, cond func() bool) bool {
+// waitCond 确定性等待条件成立：条件满足时向 ch 发信号（cap-1，重复满足不阻塞），
+// 等待方 select 超时——超时只出现在失败路径，不轮询不真睡。用于等待内部状态
+// 变化；触发点本身由假时钟驱动，完全确定性。
+func waitCond(t *testing.T, timeout time.Duration, ch <-chan struct{}, cond func() bool) {
+	t.Helper()
+	if cond() {
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ch:
+			if cond() {
+				return
+			}
+		case <-timer.C:
+			t.Fatal("timeout waiting for condition")
+		}
+	}
+}
+
+// condSignal 返回（ch, notify）：notify 在条件可能满足时调用（幂等）。
+func condSignal() (chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	return ch, func() {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// waitCondTrue 轮询等待纯内部状态（无可观测信道的白盒面，如 isStarted）：
+// 带 deadline 的快速检查循环，间隔用 runtime.Gosched 而非 sleep——检查本身
+// 极轻（一次 mutex 读），超时即失败，用于状态登记类亚毫秒级窗口。
+func waitCondTrue(t *testing.T, timeout time.Duration, cond func() bool) bool {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return true
 		}
-		time.Sleep(time.Millisecond)
+		runtime.Gosched()
 	}
 	return cond()
 }
@@ -177,11 +212,27 @@ func TestScheduler_SameSpecSerial(t *testing.T) {
 
 	// 第二个触发点到达：此时上一轮仍在执行
 	clock.Advance(5 * time.Second)
-	if !waitFor(t, 2*time.Second, func() bool {
-		return s.pendingCount() == 1
-	}) {
-		t.Fatal("第二个触发未进入待执行队列")
-	}
+	sigClosed := make(chan struct{})
+	sigPending, notifyPending := condSignal()
+	go func() {
+		for {
+			if s.pendingCount() == 1 {
+				notifyPending()
+				return
+			}
+			select {
+			case <-sigClosed:
+				return
+			default:
+				runtime.Gosched()
+			}
+		}
+	}()
+	defer func() {
+		close(sigClosed) // 放行监督 goroutine（release 后 pending 清空，条件不再成立）
+		notifyPending()
+	}()
+	waitCond(t, 2*time.Second, sigPending, func() bool { return s.pendingCount() == 1 })
 	if got := runs.Load(); got != 1 {
 		t.Errorf("并发执行了：runs = %d，期望 1（同一 spec 串行）", got)
 	}
@@ -384,7 +435,7 @@ func TestScheduler_StartTwice(t *testing.T) {
 	defer cancel()
 	go func() { _ = s.Start(ctx) }()
 
-	if !waitFor(t, 2*time.Second, func() bool { return s.isStarted() }) {
+	if !waitCondTrue(t, 2*time.Second, func() bool { return s.isStarted() }) {
 		t.Fatal("Start 未生效")
 	}
 	if err := s.Start(ctx); err == nil {
@@ -443,7 +494,7 @@ func TestScheduler_Start_ReturnsNilOnStop(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- s.Start(ctx) }()
-	if !waitFor(t, 2*time.Second, func() bool { return s.isStarted() }) {
+	if !waitCondTrue(t, 2*time.Second, func() bool { return s.isStarted() }) {
 		t.Fatal("Start 未生效")
 	}
 	if err := s.Stop(context.Background()); err != nil {
@@ -467,7 +518,7 @@ func TestScheduler_Start_ReturnsCtxErrOnCancel(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- s.Start(ctx) }()
-	if !waitFor(t, 2*time.Second, func() bool { return s.isStarted() }) {
+	if !waitCondTrue(t, 2*time.Second, func() bool { return s.isStarted() }) {
 		t.Fatal("Start 未生效")
 	}
 	cancel()

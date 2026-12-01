@@ -365,15 +365,21 @@ func (s *Scheduler) run(ctx context.Context) {
 			continue
 		}
 
-		wait := max(next.Sub(now), 0)
+		// 以注册 timer 前一刻的时钟算 wait，并在注册后复核漂移：
+		// 若「读取时刻 → NewTimer」之间时钟被推进（FakeClock 部分 Advance 或极端 STW），
+		// timer 的实际到期点会漂移到 next + drift，后续推进到 next 不会唤醒——
+		// 已越过 next 或漂移超过 1ms 时停掉重算，保证到期点紧贴 next。
+		regAt := s.clock.Now()
+		if !regAt.Before(next) {
+			continue
+		}
+		wait := next.Sub(regAt)
 		// #174：可停 timer——旧实现 clock.After 每轮新建不可停 timer，被
 		// wake（注册/注销任务触发重算）或停机打断时旧 timer 全部遗弃在原
 		// 到期点（堆积量 = 打断频率 × 剩余等待，daily cron 场景 wait 可达
 		// 小时级）。醒来/打断即 Stop，不再堆积。
 		timer := s.clock.NewTimer(wait)
-		// 防时钟在「读取 now → 注册等待」之间推进：重新核对，错过就立即重算
-		// （重算前同样先停掉刚注册的 timer）。
-		if !s.clock.Now().Before(next) {
+		if after := s.clock.Now(); !after.Before(next) || after.Sub(regAt) > time.Millisecond {
 			timer.Stop()
 			continue
 		}

@@ -17,9 +17,14 @@ import (
 // 收编为任务失败，走重试且 worker 存活。
 func TestLocalBackend_HandlerPanic_TreatedAsFailure(t *testing.T) {
 	var attempts atomic.Int32
+	retried := make(chan struct{}, 1)
 	handler := func(ctx context.Context, task *Task) error {
 		if attempts.Add(1) == 1 {
 			panic("handler boom")
+		}
+		select {
+		case retried <- struct{}{}:
+		default:
 		}
 		return nil // 重试成功
 	}
@@ -27,11 +32,17 @@ func TestLocalBackend_HandlerPanic_TreatedAsFailure(t *testing.T) {
 		WithWorkers(1),
 		WithRetry(1, 10*time.Millisecond),
 	)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	go func() { _ = b.Start(ctx) }()
-	time.Sleep(20 * time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	startErr := make(chan error, 1)
+	go func() { startErr <- b.Start(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case <-startErr:
+		case <-time.After(5 * time.Second):
+			t.Error("Start did not return after cancel")
+		}
+	}()
 
 	if err := b.Send(ctx, &Task{
 		ID:       "panic-1",
@@ -43,9 +54,10 @@ func TestLocalBackend_HandlerPanic_TreatedAsFailure(t *testing.T) {
 	}
 
 	// 第一次 panic 后应重试并成功
-	deadline := time.Now().Add(1 * time.Second)
-	for time.Now().Before(deadline) && attempts.Load() < 2 {
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-retried:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("expected retry after handler panic, got %d attempts", attempts.Load())
 	}
 	if got := attempts.Load(); got < 2 {
 		t.Fatalf("expected retry after handler panic, got %d attempts", got)

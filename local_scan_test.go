@@ -3,6 +3,7 @@ package timertask
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -33,8 +34,10 @@ func TestLocalBackend_ScanOnce_FullQueueDoesNotBlockSend(t *testing.T) {
 	}()
 
 	// 等待「锁内 pop 完成」（taskMap 清空）：此后 scanOnce 处于发送阻塞态。
-	// 旧实现持锁阻塞 ⇒ 本轮询拿不到锁 ⇒ 超时快速失败（不会挂死整个测试）。
+	// 旧实现持锁阻塞 ⇒ 本检查在 b.mu.Lock() 上阻塞 ⇒ 超时快速失败（不会挂死整个测试）。
 	popped := make(chan struct{})
+	stopPoll := make(chan struct{})
+	defer close(stopPoll)
 	go func() {
 		for {
 			b.mu.Lock()
@@ -44,7 +47,12 @@ func TestLocalBackend_ScanOnce_FullQueueDoesNotBlockSend(t *testing.T) {
 				close(popped)
 				return
 			}
-			time.Sleep(2 * time.Millisecond)
+			select {
+			case <-stopPoll:
+				return
+			default:
+				runtime.Gosched()
+			}
 		}
 	}()
 	select {
@@ -54,27 +62,36 @@ func TestLocalBackend_ScanOnce_FullQueueDoesNotBlockSend(t *testing.T) {
 	}
 
 	// 核心断言：scanOnce 阻塞在满队列发送上时，Send 不被堵死
-	sendDone := make(chan struct{})
+	sendErr := make(chan error, 1)
 	go func() {
-		_ = b.Send(context.Background(), &Task{ID: "probe-1", EndTime: time.Now().Unix() + 100})
-		close(sendDone)
+		sendErr <- b.Send(context.Background(), &Task{ID: "probe-1", EndTime: time.Now().Unix() + 100})
 	}()
 	select {
-	case <-sendDone:
+	case err := <-sendErr:
+		if err != nil {
+			t.Fatalf("Send failed: %v", err)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Send 被 scanOnce 持锁阻塞（#92/#94 回归）")
 	}
 
 	// PendingCount 同样不被堵死
-	pendDone := make(chan int64, 1)
+	type pendingRes struct {
+		n   int64
+		err error
+	}
+	pendDone := make(chan pendingRes, 1)
 	go func() {
-		n, _ := b.PendingCount(context.Background())
-		pendDone <- n
+		n, err := b.PendingCount(context.Background())
+		pendDone <- pendingRes{n: n, err: err}
 	}()
 	select {
-	case n := <-pendDone:
-		if n != 1 { // due-1 已弹出，probe-1 在队
-			t.Errorf("PendingCount = %d, want 1", n)
+	case res := <-pendDone:
+		if res.err != nil {
+			t.Fatalf("PendingCount failed: %v", res.err)
+		}
+		if res.n != 1 { // due-1 已弹出，probe-1 在队
+			t.Errorf("PendingCount = %d, want 1", res.n)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("PendingCount 被 scanOnce 持锁阻塞（#92/#94 回归）")

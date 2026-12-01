@@ -3,7 +3,6 @@ package timertask
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -15,9 +14,12 @@ import (
 // 无任何信号」，比 panic 更难排查）。修复后实例一次性：二次 Start 与停机
 // 后的 Send 都显式返回 ErrBackendStopped。
 func TestLocalBackend_SecondStart_ErrBackendStopped(t *testing.T) {
-	var ran atomic.Int32
+	ran := make(chan struct{}, 1)
 	b := NewLocalBackend(func(ctx context.Context, task *Task) error {
-		ran.Add(1)
+		select {
+		case ran <- struct{}{}:
+		default:
+		}
 		return nil
 	}, WithWorkers(1))
 
@@ -28,11 +30,9 @@ func TestLocalBackend_SecondStart_ErrBackendStopped(t *testing.T) {
 	if err := b.Send(context.Background(), &Task{ID: "c1", EndTime: time.Now().Unix()}); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && ran.Load() == 0 {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if ran.Load() == 0 {
+	select {
+	case <-ran:
+	case <-time.After(5 * time.Second):
 		t.Fatal("handler 未执行（正对照失败）")
 	}
 	cancel1()
@@ -50,8 +50,8 @@ func TestLocalBackend_SecondStart_ErrBackendStopped(t *testing.T) {
 	if err := b.Send(context.Background(), &Task{ID: "after-stop", EndTime: time.Now().Add(time.Hour).Unix()}); !errors.Is(err, ErrBackendStopped) {
 		t.Fatalf("停机后 Send = %v, want ErrBackendStopped", err)
 	}
-	if n, _ := b.PendingCount(context.Background()); n != 0 {
-		t.Fatalf("停机后任务仍入堆：PendingCount = %d, want 0", n)
+	if n, err := b.PendingCount(context.Background()); err != nil || n != 0 {
+		t.Fatalf("停机后任务仍入堆：PendingCount = %d, err = %v, want 0", n, err)
 	}
 
 	// 二次 Start 必须立刻明确失败，而不是拉起一组永不消费的僵尸 goroutine
@@ -73,24 +73,34 @@ func TestLocalBackend_SecondStart_ErrBackendStopped(t *testing.T) {
 // 尚未返回时再调 Start 也必须显式报错——否则第二组 consumer 会在第一段
 // 停机时（stopChan 关闭）集体哑火，调用方却阻塞在第二个 ctx 上毫无感知。
 func TestLocalBackend_ConcurrentStart_Rejected(t *testing.T) {
-	b := NewLocalBackend(func(ctx context.Context, task *Task) error { return nil }, WithWorkers(1))
+	started := make(chan struct{}, 1)
+	b := NewLocalBackend(func(ctx context.Context, task *Task) error {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		return nil
+	}, WithWorkers(1))
 	ctx1, cancel1 := context.WithCancel(context.Background())
-	defer cancel1()
-	go func() { _ = b.Start(ctx1) }()
+	startErr1 := make(chan error, 1)
+	go func() { startErr1 <- b.Start(ctx1) }()
+	defer func() {
+		cancel1()
+		select {
+		case <-startErr1:
+		case <-time.After(5 * time.Second):
+			t.Error("首个 Start 未在 cancel 后返回")
+		}
+	}()
 
-	// 确认第一个 Start 已完成状态登记（started 在 Start 入口同步登记）
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		b.mu.Lock()
-		started := b.st.started
-		b.mu.Unlock()
-		if started {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("第一个 Start 未进入 started 状态")
-		}
-		time.Sleep(time.Millisecond)
+	// 用一次实际消费确认第一个 Start 已完成状态登记且处于运行态
+	if err := b.Send(context.Background(), &Task{ID: "probe", EndTime: time.Now().Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("第一个 Start 未进入运行状态")
 	}
 
 	err := b.Start(context.Background())
