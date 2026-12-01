@@ -394,7 +394,7 @@ func (s *Scheduler) StartReconcile(ctx context.Context, interval time.Duration, 
 		case <-s.stopCh:
 			timer.Stop()
 			return nil // Close 触发的正常停机（#99 同口径）
-		case <-timer.C():
+		case <-timer.C:
 		}
 	}
 }
@@ -584,7 +584,7 @@ func (s *Scheduler) waitBackoff(ctx context.Context, d time.Duration) bool {
 	timer := s.cfg.clock.NewTimer(d)
 	defer timer.Stop()
 	select {
-	case <-timer.C():
+	case <-timer.C:
 		return true
 	case <-ctx.Done():
 		return false
@@ -626,7 +626,7 @@ func (s *Scheduler) scheduleTakeoverRetry(ctx context.Context, planID string, at
 		timer := s.cfg.clock.NewTimer(ttl + takeoverRetryGuard)
 		defer timer.Stop()
 		select {
-		case <-timer.C():
+		case <-timer.C:
 		case <-ctx.Done():
 			return
 		}

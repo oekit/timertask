@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/oekit/pkg/timex"
 	"github.com/oekit/timertask/local"
 )
 
@@ -26,7 +27,7 @@ type probingClock struct {
 	durs []time.Duration
 }
 
-func (c *probingClock) NewTimer(d time.Duration) local.Timer {
+func (c *probingClock) NewTimer(d time.Duration) *timex.Timer {
 	c.mu.Lock()
 	c.durs = append(c.durs, d)
 	c.mu.Unlock()
