@@ -21,7 +21,6 @@ func (c *countingClock) NewTimer(d time.Duration) *timex.Timer {
 	return c.Clock.NewTimer(d)
 }
 
-
 // TestStartReconcile_StopsTimerOnExit 钉住 #174：对账循环的周期等待必须走
 // 可停 timer（clock.NewTimer）而非 clock.After——旧实现每轮新建不可停 timer，
 // ctx 取消 / Close 退出时遗弃一个挂满整个 interval 的 timer；且退出路径必须
