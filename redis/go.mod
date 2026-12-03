@@ -3,19 +3,19 @@ module github.com/oekit/timertask/redis
 go 1.26.0
 
 require (
-	github.com/alicebob/miniredis/v2 v2.40.0
+	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/oekit/concurrency v0.43.0
 	github.com/oekit/logx v0.14.0
 	github.com/oekit/pkg v0.68.2
 	github.com/oekit/timertask v0.6.2
-	github.com/redis/go-redis/v9 v9.23.0
+	github.com/redis/go-redis/v9 v9.24.1
 )
 
 require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/yuin/gopher-lua v1.1.1 // indirect
 	go.uber.org/atomic v1.12.0 // indirect
-	golang.org/x/sys v0.48.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
 )
 
 // 本地开发用：父模块尚未发版时也能编译/测试。
