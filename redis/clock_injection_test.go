@@ -6,13 +6,10 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/oekit/pkg/timex/clocktest"
 	"github.com/oekit/timertask"
 	goredis "github.com/redis/go-redis/v9"
 )
-
-type fakeClock struct{ now time.Time }
-
-func (f *fakeClock) Now() time.Time { return f.now }
 
 // TestNewRedisBackend_WithClock_ControlsRedisTimeSource 钉住 #152：WithClock
 // 对 RedisBackend 不得是静默 no-op——consumeRemoteOnce 的「到点」判断必须走
@@ -31,7 +28,7 @@ func TestNewRedisBackend_WithClock_ControlsRedisTimeSource(t *testing.T) {
 	t.Cleanup(func() { _ = c.Close() })
 
 	now := time.Unix(1700000000, 0)
-	fake := &fakeClock{now: now}
+	fake := clocktest.NewFakeClock(now)
 	b := NewRedisBackend("clk", c, func(ctx context.Context, task *timertask.Task) error { return nil },
 		timertask.WithBuckets(4),
 		timertask.WithClock(fake),
@@ -50,7 +47,7 @@ func TestNewRedisBackend_WithClock_ControlsRedisTimeSource(t *testing.T) {
 	}
 
 	// 推进假时钟到触发点之后（不真睡）→ 到点消费
-	fake.now = now.Add(2 * time.Hour)
+	fake.Advance(2 * time.Hour)
 	b.consumeRemoteOnce(context.Background())
 	if got := b.LocalPendingCount(); got != 1 {
 		t.Fatalf("时钟推进后任务未被消费：%d（#152：到点判断须随注入时钟推进）", got)
