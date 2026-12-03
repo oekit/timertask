@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/oekit/pkg/timex/clocktest"
 	"github.com/oekit/timertask"
 	goredis "github.com/redis/go-redis/v9"
 )
@@ -26,7 +27,7 @@ func TestShardManager_Heartbeat_FakeClockTimestampAndExpiry(t *testing.T) {
 
 	// 假时钟钉在 2023（相对真实时钟在遥远过去），阈值口径由它决定。
 	now := time.Unix(1700000000, 0)
-	s := NewShardManager("clk-ttl", c, 16, WithShardClock(&fakeClock{now: now}))
+	s := NewShardManager("clk-ttl", c, 16, WithShardClock(clocktest.NewFakeClock(now)))
 	key := s.heartbeatKey()
 
 	seed := func(member string, age time.Duration) {
@@ -82,7 +83,7 @@ func TestShardManager_Heartbeat_FakeClockExpiryAdvances(t *testing.T) {
 	t.Cleanup(func() { _ = c.Close() })
 
 	now := time.Unix(1700000000, 0)
-	fake := &fakeClock{now: now}
+	fake := clocktest.NewFakeClock(now)
 	s := NewShardManager("clk-ttl2", c, 16, WithShardClock(fake))
 	key := s.heartbeatKey()
 
@@ -104,7 +105,7 @@ func TestShardManager_Heartbeat_FakeClockExpiryAdvances(t *testing.T) {
 	}
 
 	// 推进 6s（超过 heartbeatTimeout 5s）：下一拍心跳清掉 peer。
-	fake.now = now.Add(6 * time.Second)
+	fake.Advance(6 * time.Second)
 	s.heartbeat(context.Background())
 	n, err = c.ZCard(context.Background(), key).Result()
 	if err != nil {
@@ -124,7 +125,7 @@ func TestNewRedisBackend_ClockPropagatesToShardManager(t *testing.T) {
 	t.Cleanup(func() { _ = c.Close() })
 
 	now := time.Unix(1700000000, 0)
-	fake := &fakeClock{now: now}
+	fake := clocktest.NewFakeClock(now)
 	b := NewRedisBackend("clk-prop", c, func(context.Context, *timertask.Task) error { return nil },
 		timertask.WithBuckets(4),
 		timertask.WithClock(fake),
