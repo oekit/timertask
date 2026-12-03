@@ -1,3 +1,7 @@
+## [v0.6.3] — 2026-12-04
+
+- chore: 测试层 fakeClock 收编 clocktest 单源（#356，第七轮审计 Lane4 条目6——手写最小双删除、Advance 驱动替代裸改字段，五处调用点含 shard 两处）；随车 dependabot redis 依赖 bump
+
 ## [v0.6.2] — 2026-12-02
 
 - fix(scheduler): `run()` 时钟漂移 TOCTOU 真修（#348 压测定位）——读 now→NewTimer 注册之间假时钟被 Advance 推进时，timer 到期点漂移到 next+drift，Advance 不再唤醒（CI 实测 flake：TestReconcile_FingerprintChangeReinstalls 负断言偶发红；GOMAXPROCS=2 修复前 50 次内必现）。修：以注册前一刻 regAt 算 wait，注册后复核漂移（越过 next 或漂移>1ms 即 Stop 重算）；修复后 100 次全绿。同 PR 携带主仓 sleep 燃尽（19→18+1 C 类，pkg#635 第二拍收官）。
