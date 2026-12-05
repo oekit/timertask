@@ -6,7 +6,7 @@ require (
 	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/oekit/concurrency v0.43.1
 	github.com/oekit/logx v0.14.0
-	github.com/oekit/pkg v0.69.1
+	github.com/oekit/pkg v0.70.0
 	github.com/oekit/timertask v0.6.3
 	github.com/redis/go-redis/v9 v9.24.1
 )
