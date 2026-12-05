@@ -51,11 +51,11 @@ func TestLeaseRequeue_MemberStableAcrossResend(t *testing.T) {
 	}
 
 	// 租约到期（确定性模拟：把租约 score 拨到过去，等价时间流逝过 visibility）
-	if err := b.client.ZAdd(ctx, b.processingKey(), goredis.Z{
+	if addErr := b.client.ZAdd(ctx, b.processingKey(), goredis.Z{
 		Score:  float64(now - 100),
 		Member: sendMember,
-	}).Err(); err != nil {
-		t.Fatal(err)
+	}).Err(); addErr != nil {
+		t.Fatal(addErr)
 	}
 	b.reapExpiredLeases(ctx)
 
@@ -77,8 +77,8 @@ func TestLeaseRequeue_MemberStableAcrossResend(t *testing.T) {
 	}
 
 	// 同拍重发同一任务：命中 ZAdd 的 score 更新而非新增条目
-	if err := b.Send(ctx, task); err != nil {
-		t.Fatal(err)
+	if sendErr := b.Send(ctx, task); sendErr != nil {
+		t.Fatal(sendErr)
 	}
 	after, err := b.client.ZRange(ctx, key, 0, -1).Result()
 	if err != nil {
@@ -122,14 +122,14 @@ func TestLeaseRequeue_RetryCountHashLifecycle(t *testing.T) {
 
 	// 回投一轮（claim → 租约到期 → reap）
 	now := b.now().Unix()
-	if ok, err := b.claimTaskWithLease(ctx, key, sendMember, now); err != nil || !ok {
-		t.Fatalf("claim: ok=%v err=%v", ok, err)
+	if ok, claimErr := b.claimTaskWithLease(ctx, key, sendMember, now); claimErr != nil || !ok {
+		t.Fatalf("claim: ok=%v err=%v", ok, claimErr)
 	}
-	if err := b.client.ZAdd(ctx, b.processingKey(), goredis.Z{
+	if addErr := b.client.ZAdd(ctx, b.processingKey(), goredis.Z{
 		Score:  float64(now - 100),
 		Member: sendMember,
-	}).Err(); err != nil {
-		t.Fatal(err)
+	}).Err(); addErr != nil {
+		t.Fatal(addErr)
 	}
 	b.reapExpiredLeases(ctx)
 
@@ -159,8 +159,8 @@ func TestLeaseRequeue_RetryCountHashLifecycle(t *testing.T) {
 		t.Fatalf("死信条目数 = %d err=%v, want 1", len(dead), err)
 	}
 	var recorded timertask.Task
-	if err := json.Unmarshal([]byte(dead[0]), &recorded); err != nil {
-		t.Fatal(err)
+	if unmarshalErr := json.Unmarshal([]byte(dead[0]), &recorded); unmarshalErr != nil {
+		t.Fatal(unmarshalErr)
 	}
 	if recorded.RetryCount != 2 {
 		t.Fatalf("死信记录 retry_count = %d, want 2（租约回投 1 + 本轮 1；#189：死信不得少报）", recorded.RetryCount)

@@ -227,7 +227,7 @@ func (b *RedisBackend) Send(ctx context.Context, task *timertask.Task) error {
 	key := b.taskKey(task.ID)
 	_, err = b.client.ZAdd(ctx, key, goredis.Z{
 		Score:  float64(task.EndTime),
-		Member: string(data),
+		Member: data,
 	}).Result()
 	if err != nil {
 		return pkgerrors.Wrapf(err, "timertask: ZADD %s", key)

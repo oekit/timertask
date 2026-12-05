@@ -87,7 +87,7 @@ func generateClientID() string {
 	b := make([]byte, 8)
 	if _, err := rand.Read(b); err != nil {
 		// 回退：crypto 不可用时用时间戳 + math/rand 保证唯一性，而非 panic
-		//（#237：注释声称两者混合，实现只有时间戳——同纳秒启动的两实例
+		// （#237：注释声称两者混合，实现只有时间戳——同纳秒启动的两实例
 		// 会撞 ID。时间戳 ⊕ math/rand 混合。）
 		binary.BigEndian.PutUint64(b, uint64(time.Now().UnixNano())^mrand.Uint64())
 	}
