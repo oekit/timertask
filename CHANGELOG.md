@@ -1,3 +1,7 @@
+## [redis/v0.2.26] — 2026-12-06
+
+- refactor(redis): 嵌套模块 golangci-lint 存量 8 问题清零（shadow/unconvert/gocritic，纯机械零行为变化）；随车 ci.yml 新增 nested-lint job（--build-tags=integration，补根模块-only 的 lint 门禁洞）。
+
 ## [v0.6.3] — 2026-12-04
 
 - chore: 测试层 fakeClock 收编 clocktest 单源（#356，第七轮审计 Lane4 条目6——手写最小双删除、Advance 驱动替代裸改字段，五处调用点含 shard 两处）；随车 dependabot redis 依赖 bump
