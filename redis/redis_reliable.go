@@ -305,9 +305,9 @@ func (b *RedisBackend) reapExpiredLeases(ctx context.Context) {
 			// 死信失败 ⇒ 租约保留下轮重试；onFailure 只在确认进死信后
 			// 触发（回扫重试成功才回调，不重复不丢失）。
 			log.Error("lease requeue exhausted", "taskID", task.ID, "retryCount", task.RetryCount)
-			if err := b.deadLetterTaskAck(ctx, "dead_letter", task, member); err != nil {
+			if ackErr := b.deadLetterTaskAck(ctx, "dead_letter", task, member); ackErr != nil {
 				log.Error("dead letter ack failed, lease kept for retry",
-					"taskID", task.ID, logx.ErrKey, err)
+					"taskID", task.ID, logx.ErrKey, ackErr)
 				continue
 			}
 			if b.onFailure != nil {
