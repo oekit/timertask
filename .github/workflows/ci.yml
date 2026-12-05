@@ -41,3 +41,20 @@ jobs:
           REDIS_ADDR: '127.0.0.1:6379'
           GOWORK: 'off'
         run: cd redis && go test -tags=integration ./... -count=1 -v
+
+  # 嵌套模块 lint（R10 门禁补洞）：复用工作流的 lint job 只跑根模块，
+  # timertask/redis 的存量问题（shadow/unconvert/gocritic）此前从未被门禁
+  # 看见。--build-tags=integration 覆盖带 tag 的集成测试文件。
+  nested-lint:
+    name: Lint (nested redis)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.14.0
+          working-directory: redis
+          args: --timeout 5m --build-tags=integration
