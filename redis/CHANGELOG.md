@@ -2,6 +2,10 @@
 
 由 oekit/timertask v0.2.0 拆分而来（Redis 形态独立成模块）。
 
+## [v0.2.26] — 2026-12-06
+
+- 随本次 train 一并发布（只发嵌套模块，父模块本次不发版）
+
 ## [v0.2.25] — 2026-12-02
 
 - build: 嵌套地板 timertask v0.6.1 → v0.6.2（跟随 v0.6.2 发版，release_train 嵌套 train）——父模块 scheduler TOCTOU 真修（#348）+主仓 sleep 燃尽；redis 零消费 scheduler 面，零迁移。
