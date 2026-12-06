@@ -1,3 +1,7 @@
+## [redis/v0.5.0] — 2026-12-06
+
+- **版本线跃迁 v0.2.26 → v0.5.0**（redis 嵌套模块演进阶段标记）：redis 后端进入稳定运营期——真 Redis 集成覆盖 4 个 Lua 脚本（原子消费/租约领取/可见性超时重投/死信）+ 租约时序与并发零双领验证 + 独立 integration job；嵌套 lint 存量清零并接入 nested-lint 门禁；随车依赖地板焊入 pkg v0.70.1 / concurrency v0.43.2 / logx v0.15.0。API 与行为相对 v0.2.26 无变化（纯版本号跃迁 + 地板）。
+
 ## [redis/v0.2.26] — 2026-12-06
 
 - refactor(redis): 嵌套模块 golangci-lint 存量 8 问题清零（shadow/unconvert/gocritic，纯机械零行为变化）；随车 ci.yml 新增 nested-lint job（--build-tags=integration，补根模块-only 的 lint 门禁洞）。
