@@ -2,4 +2,4 @@ module github.com/oekit/timertask
 
 go 1.26.0
 
-require github.com/oekit/pkg v0.73.0
+require github.com/oekit/pkg v0.74.0
