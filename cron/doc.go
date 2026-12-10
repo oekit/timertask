@@ -36,4 +36,6 @@
 //
 // 本包是 github.com/oekit/timertask 的同模块子包，import local 复用触发
 // 引擎；需要裸 cron 触发（无计划表/无互斥/无台账）直接用 local.Scheduler。
+//
+// 生命周期: Experimental
 package cron

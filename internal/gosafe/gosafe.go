@@ -9,6 +9,8 @@
 // 刻意只有 github.com/oekit/pkg（纯 stdlib 嵌入式场景可用，见根包
 // logging.go），不为一个 recover 拖进 concurrency 仓；pkg/gosafe 同属
 // pkg 底座，引它不破纪律。redis 嵌套模块不受此约束，仍用 async.GoSafe。
+//
+// 生命周期: Experimental
 package gosafe
 
 import pkggosafe "github.com/oekit/pkg/gosafe"
