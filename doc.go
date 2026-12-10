@@ -57,4 +57,6 @@
 // 哪种任务选哪种模式：
 //   - 提醒/审计/计费等不可丢事件 → DeliveryAtLeastOnce + 调用方幂等；
 //   - 可丢弃的指标/通知/缓存预热 → DeliveryAtMostOnce（更省 Redis 往返）。
+//
+// 生命周期: Experimental
 package timertask
