@@ -1,0 +1,47 @@
+# timertask/redis API 生命周期清单（嵌套模块）
+#
+# 口径单源见 oekit/matrix-tools/docs/api-lifecycle-guide.md
+# （三档分级、breaking 定义、since 复算公式、嵌套模块边界与 symbols remove 纪律）。
+#
+# 本模块是**独立模块**（module github.com/oekit/timertask/redis，自带 go.mod
+# 与 redis/vX.Y.Z tag 线），因此**独立成册**：父模块 timertask 的
+# api-lifecycle.yaml 不登记本模块的包。双面设计与父清单同源：
+#   1. 清单里登记的每个包，其 package doc 的「// 生命周期: <级别>」必须与本清单
+#      level 一致；
+#   2. 清单必须覆盖本模块全部生产包（新增包不登记 = 门禁红）；
+#   3. Deprecated 条目必须给 replacement 且符号真实存在。
+#
+# 判据脚本住治理仓 matrix-tools（本仓只留声明面：清单 + 包注释 + 仓根
+# docs/api-compat.md），消费方依赖图不受影响。CI 对两个模块各调用一次门禁
+# （`for mod in . redis`），嵌套模块的 --check-compat-doc 自动向上查找仓根
+# docs/api-compat.md 承诺表（「模块」列写 redis 的行）。
+#
+# 字段口径：
+#   - pkg：包路径（相对**本模块**根；根包写作 "."）。
+#   - level：Experimental / Stable / Deprecated 三档。
+#   - since：当前级别承诺自**本模块版本线**的哪一版起生效（写作 vX.Y.Z，不带
+#     redis/ 前缀——门禁只认 vX.Y.Z 形态）。
+#   - reason：定级理由，必填。
+#
+# 「实测消费方」口径：oekit 工作区内除 timertask 自身外的全部 git 仓，逐仓扫
+# HEAD 源码里 github.com/oekit/timertask/redis 的 import（生产与 _test.go 分列；
+# oekit/matrix.go 的 BOM 元数据字符串不算 import）。父仓对「timertask/redis」
+# 的 go.mod 地板依赖属同仓模块边界内自用，不计外部下游。
+#
+# since 依据（可复算）：本模块自 redis/v0.2.0 拆分首发（2026-10-19，独立
+# go.mod 隔离 go-redis 依赖树），本模块版本线（redis/vX.Y.Z）无已公告 breaking
+# ——redis/v0.5.0 版本线跃迁 v0.2.26 → v0.5.0 纯版本号 + 地板（API 与行为
+# 相对 v0.2.26 无变化）；redis/v0.2.23 随父模块 v0.6.0 的 local.Clock BREAKING
+# 零迁移（redis 对父模块仅消费 Handler/TimerTaskOption 面）。
+
+version: 1
+
+packages:
+  # ── Experimental（1 个）：本模块生产消费方为零，按口径书默认 Experimental ──
+  - pkg: .
+    level: Experimental
+    since: v0.2.0
+    reason: Redis 分布式定时任务后端（嵌套模块根包，包名 redis：4 个生产 Lua 脚本的 EVAL 原子语义——入队/取任务、租约领取、可见性超时重投、死信 Ack；at-least-once/at-most-once 双投递语义与父包 BackendConfig 接线；真 Redis integration job 覆盖租约时序与并发零双领）。按本清单口径实测消费方 0 个仓 0 个 import 文件（org 内 go.mod require 仅伞仓 oekit 的 BOM 一行 timertask/redis v0.5.0，无 import 伴随；matrix.go 元数据字符串不计 import；跨 org 候选仓按治理台账口径零命中；父模块经 go.mod 地板消费属同仓模块边界内自用）——零生产下游按口径书默认 Experimental，升级风险自负。破坏史：自 redis/v0.2.0 拆分首发（2026-10-19，独立 go.mod 隔离 go-redis 依赖树）以来本模块版本线无已公告 breaking——redis/v0.5.0 版本线跃迁 v0.2.26 → v0.5.0 纯版本号 + 地板（pkg v0.70.1 / concurrency v0.43.2 / logx v0.15.0），API 与行为零变化；redis/v0.2.23 随父模块 v0.6.0 local.Clock BREAKING 零迁移。⇒ since 取首次落地发布版 v0.2.0。首个真实消费方接手后再评估转 Stable。
+
+# 本波无 Deprecated 包，也无已标 // Deprecated: 的导出符号——symbols 段留空。
+symbols:
