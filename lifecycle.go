@@ -3,6 +3,8 @@ package timertask
 import (
 	"sync"
 	"time"
+
+	"github.com/oekit/pkg/gosafe"
 )
 
 // DefaultShutdownDrainGrace 是停机时等 in-flight worker 到任务边界的有界
@@ -82,10 +84,12 @@ func (st *StartState) MarkStoppedLocked() {
 // 骨架收敛于此，宽限预算传 DefaultShutdownDrainGrace（或测试自定值）。
 func DrainWorkers(wg *sync.WaitGroup, grace time.Duration) bool {
 	done := make(chan struct{})
-	go func() {
+	// 收编裸 go func（2026-12-10 第五波，基线 R3 摘除）：wg.Wait/close 均
+	// 无 panic 面，gosafe 护栏为纯保险。
+	gosafe.Go(func() {
 		wg.Wait()
 		close(done)
-	}()
+	})
 	select {
 	case <-done:
 		return true
