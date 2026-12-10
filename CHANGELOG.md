@@ -1,3 +1,11 @@
+## [v0.6.4] — 2026-12-10
+
+- feat(api-lifecycle): 根模块与 redis 嵌套模块接入 API 生命周期清单与门禁（--check-compat-doc）（#381）; ci(security): 启用 CodeQL 定时扫描（oekit/oekit#388）（#377）
+
+## [redis/v0.5.1] — 2026-12-10
+
+- feat(api-lifecycle): 根模块与 redis 嵌套模块接入 API 生命周期清单与门禁（--check-compat-doc）（#381）; ci(security): 启用 CodeQL 定时扫描（oekit/oekit#388）（#377）
+
 ## [redis/v0.5.0] — 2026-12-06
 
 - **版本线跃迁 v0.2.26 → v0.5.0**（redis 嵌套模块演进阶段标记）：redis 后端进入稳定运营期——真 Redis 集成覆盖 4 个 Lua 脚本（原子消费/租约领取/可见性超时重投/死信）+ 租约时序与并发零双领验证 + 独立 integration job；嵌套 lint 存量清零并接入 nested-lint 门禁；随车依赖地板焊入 pkg v0.70.1 / concurrency v0.43.2 / logx v0.15.0。API 与行为相对 v0.2.26 无变化（纯版本号跃迁 + 地板）。
