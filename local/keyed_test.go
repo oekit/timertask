@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/oekit/pkg/timex/cron"
 )
 
 // collectFires 返回一个把触发时间发给带标记通道的任务。
@@ -613,5 +616,119 @@ func TestReconcile_EntryFingerprint(t *testing.T) {
 	case m := <-mark:
 		t.Fatalf("指纹未变轮不应重装：%q", m)
 	default:
+	}
+}
+
+// TestReconcile_InLockRecheckRecoversConcurrentUnschedule 钉住：Reconcile
+// 锁外解析窗口内并发 Unschedule 掉一个「期望集里原本未变」的 key 后，锁内
+// 复核必须发现缺失并重新安装（旧实现在锁外判 unchanged 后跳过该 key，锁内
+// 只处理 installs/vanished，收敛丢失）。
+func TestReconcile_InLockRecheckRecoversConcurrentUnschedule(t *testing.T) {
+	s, clock := newTestScheduler(t, Config{})
+	mark := make(chan string, 16)
+	if err := s.ScheduleFor("a", "@every 5s", collectFires(mark, "a-orig")); err != nil {
+		t.Fatal(err)
+	}
+	start(t, s)
+
+	hookEntered := make(chan struct{})
+	hookRelease := make(chan struct{})
+	var once sync.Once
+	s.parseSpecHook = func(spec string) (cron.Schedule, error) {
+		if spec == "*/7 * * * * *" {
+			once.Do(func() { close(hookEntered) })
+			<-hookRelease // 卡住锁外解析阶段，制造并发窗口
+		}
+		sched, err := cron.Parse(spec)
+		if ss, ok := sched.(*cron.SpecSchedule); ok {
+			ss.Location = time.UTC
+		}
+		return sched, err
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- s.Reconcile([]Entry{
+			{Key: "a", Spec: "@every 5s", Task: collectFires(mark, "a-new")}, // 预判 unchanged
+			{Key: "b", Spec: "*/7 * * * * *", Task: collectFires(mark, "b")}, // 新 key（解析阻塞点）
+		})
+	}()
+	select {
+	case <-hookEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Reconcile did not reach lock-free parse phase")
+	}
+
+	// 并发 Unschedule 掉「预判未变」的 a：锁内复核必须重新安装。
+	if !s.UnscheduleFor("a") {
+		t.Fatal("UnscheduleFor(a) = false, want true")
+	}
+	close(hookRelease)
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Reconcile did not return")
+	}
+
+	keys := s.InstalledKeys()
+	if len(keys) != 2 || keys[0] != "a" || keys[1] != "b" {
+		t.Fatalf("InstalledKeys = %v, want [a b]（并发 Unschedule 后锁内复核必须补齐收敛）", keys)
+	}
+	// 补齐安装的 a 用期望集里的新 Task 真正跑起来（T+5 网格拍点）。
+	clock.Advance(5 * time.Second)
+	if got := waitMark(t, mark, 2*time.Second); got != "a-new@5" {
+		t.Fatalf("reinstalled a fired %q, want a-new@5", got)
+	}
+}
+
+// TestReconcile_BadSpecFailureSemanticsWithHook 钉住：可注入 parse hook 的
+// 坏 spec 仍保持旧失败语义——错误汇总返回、该 key 既有注册保留、新 key 不
+// 安装，其余正常条目照常收敛。
+func TestReconcile_BadSpecFailureSemanticsWithHook(t *testing.T) {
+	s, clock := newTestScheduler(t, Config{})
+	s.parseSpecHook = func(spec string) (cron.Schedule, error) {
+		if spec == "bad-hook" {
+			return nil, errors.New("parse hook boom")
+		}
+		sched, err := cron.Parse(spec)
+		if ss, ok := sched.(*cron.SpecSchedule); ok {
+			ss.Location = time.UTC
+		}
+		return sched, err
+	}
+	mark := make(chan string, 16)
+	if err := s.ScheduleFor("keep", "@every 5s", collectFires(mark, "keep")); err != nil {
+		t.Fatal(err)
+	}
+	start(t, s)
+
+	err := s.Reconcile([]Entry{
+		{Key: "keep", Spec: "bad-hook", Task: collectFires(mark, "ghost")}, // 变更失败 ⇒ 旧注册保留
+		{Key: "newbad", Spec: "bad-hook", Task: collectFires(mark, "ghost2")},
+		{Key: "good", Spec: "@every 5s", Task: collectFires(mark, "good")},
+	})
+	if err == nil {
+		t.Fatal("坏 spec 应返回错误")
+	}
+	if !strings.Contains(err.Error(), "parse hook boom") {
+		t.Fatalf("error = %v, want parse hook error", err)
+	}
+	keys := s.InstalledKeys()
+	if len(keys) != 2 || keys[0] != "good" || keys[1] != "keep" {
+		t.Fatalf("InstalledKeys = %v, want [good keep]（坏 spec 不装、旧注册保留）", keys)
+	}
+	// T+5：keep 的旧注册与 good 都应照常触发；ghost/ghost2 不得出现。
+	clock.Advance(5 * time.Second)
+	seen := waitMarkSet(t, mark, 2, 2*time.Second)
+	if !seen["keep"] || !seen["good"] {
+		t.Fatalf("marks = %v, want keep+good（坏 spec 不得影响其余收敛/旧注册）", seen)
+	}
+	select {
+	case m := <-mark:
+		t.Fatalf("unexpected firing: %q", m)
+	case <-time.After(100 * time.Millisecond):
 	}
 }

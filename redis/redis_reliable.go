@@ -83,6 +83,79 @@ var requeueLeaseScript = goredis.NewScript(`
 	return 1
 `)
 
+// reapLeaseScript 是租约到期回扫的单条原子脚本（#深挖）：把「ZSCORE 过期
+// 复核（原子认领）+ retry_count HINCRBY + 回投/死信 + 摘租约」合并在同一
+// 个 hash-tag（`{timertask.<buzType>}` 同 slot）Lua 脚本内。
+//
+// 此前流程是「ZRangeByScore 扫出 → HIncrBy → 回投/死信 → 摘租约」多条独立
+// 命令：多实例并发回扫或停机窗口双入口（Start 与 reapLoop 各跑一遍）时，
+// 两个回扫都会看到同一条过期租约，各自 HIncrBy +1（计数双跳），甚至一侧按
+// 旧计数回投、另一侧按新计数进死信——死信与回投并存、任务双跑。脚本内
+// redis.call 串行执行且首步先 ZSCORE 复核：首个脚本通过后已推进计数并摘掉
+// processing，后续脚本看到 ZSCORE 缺失（或续租后 score > now）直接返回 0，
+// 不会重复计数/重复死信/重复回投。
+//
+// ARGV[4]=expectedOldCount 是 Go 侧按旧计数预构造死信 member（含真实
+// retry_count）的前提：脚本 HGET 复核实际计数须等于期望值才推进，否则返回
+// {-1, current} 让调用方刷新前缀重试（正常并发下先赢家已摘租约，后来者走
+// ZSCORE=0 分支，不会到这里）。HINCRBY 先于目标写入保持既有失败语义
+// （目标写失败时租约保留、计数已推进，下轮重试收敛，不丢任务）。
+//
+// KEYS[1]=processing zset, KEYS[2]=shard zset, KEYS[3]=retry_count hash,
+// KEYS[4]=dead letter zset
+// ARGV[1]=processing member, ARGV[2]=now (unix sec), ARGV[3]=retry field,
+// ARGV[4]=expected old count, ARGV[5]=maxRetry,
+// ARGV[6]=requeue score (EndTime), ARGV[7]=requeue member (canonical),
+// ARGV[8]=dead letter member (marshal task with real retry_count),
+// ARGV[9]=dead score (unix sec), ARGV[10]=dead letter max length
+// 返回 {status, count}: 0=未过期/已被认领（不做任何事），-1=计数已变（重试），
+// 1=已回投，2=已进死信。
+var reapLeaseScript = goredis.NewScript(`
+	local score = redis.call('zscore', KEYS[1], ARGV[1])
+	if not score or tonumber(score) > tonumber(ARGV[2]) then
+		return {0, 0}
+	end
+	local cur = redis.call('hget', KEYS[3], ARGV[3])
+	if not cur then
+		cur = 0
+	else
+		cur = tonumber(cur)
+	end
+	if cur ~= tonumber(ARGV[4]) then
+		return {-1, cur}
+	end
+	local count = redis.call('hincrby', KEYS[3], ARGV[3], 1)
+	if count > tonumber(ARGV[5]) then
+		redis.call('zadd', KEYS[4], tonumber(ARGV[9]), ARGV[8])
+		redis.call('zremrangebyrank', KEYS[4], 0, -tonumber(ARGV[10]) - 1)
+		redis.call('hdel', KEYS[3], ARGV[3])
+		redis.call('zrem', KEYS[1], ARGV[1])
+		return {2, count}
+	else
+		redis.call('zadd', KEYS[2], tonumber(ARGV[6]), ARGV[7])
+		redis.call('zrem', KEYS[1], ARGV[1])
+		return {1, count}
+	end
+`)
+
+// reapPoisonLeaseScript 是毒丸租约回扫的原子脚本：ZSCORE 过期复核后原样写
+// 死信 + 裁剪 + 摘租约，同一 hash-tag Lua 内完成，避免并发回扫重复写死信
+// 或续租后误摘活跃租约。
+//
+// KEYS[1]=processing zset, KEYS[2]=dead letter zset
+// ARGV[1]=poison member, ARGV[2]=now (unix sec), ARGV[3]=dead score,
+// ARGV[4]=dead letter max length
+var reapPoisonLeaseScript = goredis.NewScript(`
+	local score = redis.call('zscore', KEYS[1], ARGV[1])
+	if not score or tonumber(score) > tonumber(ARGV[2]) then
+		return 0
+	end
+	redis.call('zadd', KEYS[2], tonumber(ARGV[3]), ARGV[1])
+	redis.call('zremrangebyrank', KEYS[2], 0, -tonumber(ARGV[4]) - 1)
+	redis.call('zrem', KEYS[1], ARGV[1])
+	return 1
+`)
+
 func (b *RedisBackend) processingKey() string {
 	return fmt.Sprintf(processingKeyPattern, b.buzType)
 }
@@ -254,6 +327,10 @@ func (b *RedisBackend) renewLoop(ctx context.Context, member string, stop <-chan
 
 // reapExpiredLeases 把租约到期的任务按 RetryCount 重投回分片 ZSet。
 // 崩溃前未 Ack 的任务由本回扫捡回，实现 at-least-once（可容忍重复，调用方幂等）。
+//
+// 每条任务的处理收敛为单个 Lua 原子脚本（reapLeaseScript /
+// reapPoisonLeaseScript）：过期复核、计数推进、回投/死信与摘租约同脚本
+// 完成，多实例并发回扫或停机双入口下计数只 +1、死信不重复、回投不残留租约。
 func (b *RedisBackend) reapExpiredLeases(ctx context.Context) {
 	now := b.now().Unix() // #152：过期判定走注入时钟
 	pkey := b.processingKey()
@@ -273,11 +350,9 @@ func (b *RedisBackend) reapExpiredLeases(ctx context.Context) {
 		task := b.parseTask(member)
 		if task == nil {
 			// #175：毒丸租约不能静默丢弃——原样进死信再摘租约止损。
-			// #197：死信+摘租约走同一 Lua 原子面——失败时**不摘租约**
-			// （租约保留下轮回扫重试死信写入），此前两独立往返下半失败
-			// 会让毒丸三处皆无（bestEffort 吞错 + Ack 照常）。
-			if err := b.deadLetterAck(ctx, "dead_letter_poison", member, member); err != nil {
-				log.Error("dead letter ack failed, lease kept for retry",
+			// #深挖：死信+摘租约走同一 ZSCORE 复核原子脚本，失败时租约保留。
+			if err := b.reapPoisonLease(ctx, member, now); err != nil {
+				log.Error("dead letter poison ack failed, lease kept for retry",
 					"member", member, logx.ErrKey, err)
 			}
 			continue
@@ -286,54 +361,106 @@ func (b *RedisBackend) reapExpiredLeases(ctx context.Context) {
 		// 一致（否则同一份任务在两条路径上的重试语义会分叉）。归一单源
 		// （#169）：根包导出的 timertask.NormalizeRetry。
 		timertask.NormalizeRetry(task)
-		// 重试计数走 retry-count hash（#188）：member 不再携带真实
-		// retry_count（字节稳定，「回投 member = Send member」），计数单源
-		// 在 hash 里推进。HIncrBy 失败时租约保留、下轮回扫再投（at-least-once，
-		// 计数未推进只是少记一轮，不丢任务）。
-		count, err := b.client.HIncrBy(ctx, b.retryCountKey(), b.retryCountField(task), 1).Result()
-		if err != nil {
-			log.Error("reap incr retry count failed", "taskID", task.ID, logx.ErrKey, err)
+
+		field := b.retryCountField(task)
+		oldCount, err := b.client.HGet(ctx, b.retryCountKey(), field).Int64()
+		if err != nil && err != goredis.Nil {
+			log.Error("reap get retry count failed", "taskID", task.ID, logx.ErrKey, err)
 			continue
 		}
-		task.RetryCount = int(count)
-		// 判定「重试次数耗尽」**不能**再加 `task.MaxRetry > 0` 的守卫：
-		// MaxRetry<=0 时该守卫会让本分支永远不可达 ⇒ 租约到期后任务被无限
-		// 重投（既不进死信、也不停止）——而 worker 侧对同一份任务早就判过
-		// 「执行一次、不重试」了。
-		if task.RetryCount > task.MaxRetry {
-			// 租约重投次数耗尽 → 死信 + 摘租约（#197 原子面）。
-			// 死信失败 ⇒ 租约保留下轮重试；onFailure 只在确认进死信后
-			// 触发（回扫重试成功才回调，不重复不丢失）。
-			log.Error("lease requeue exhausted", "taskID", task.ID, "retryCount", task.RetryCount)
-			if ackErr := b.deadLetterTaskAck(ctx, "dead_letter", task, member); ackErr != nil {
-				log.Error("dead letter ack failed, lease kept for retry",
-					"taskID", task.ID, logx.ErrKey, ackErr)
+		if err == goredis.Nil {
+			oldCount = 0
+		}
+
+		// 计数竞争/失败重试最多几轮；正常并发回扫的后来者会在脚本里走
+		// ZSCORE 缺失分支返回 0，不需要重试。
+		for range 4 {
+			expected := oldCount
+			nextCount := expected + 1
+			requeueMember, mErr := b.canonicalMember(task)
+			if mErr != nil {
+				log.Error("reap marshal failed", "taskID", task.ID, logx.ErrKey, mErr)
+				break
+			}
+			var deadMember string
+			if nextCount > int64(task.MaxRetry) {
+				deadTask := *task
+				deadTask.RetryCount = int(nextCount)
+				data, jErr := json.Marshal(&deadTask)
+				if jErr != nil {
+					log.Error("reap dead letter marshal failed", "taskID", task.ID, logx.ErrKey, jErr)
+					break
+				}
+				deadMember = string(data)
+			}
+
+			status, count, sErr := b.reapLeaseAtomic(ctx, task, member, requeueMember, deadMember, expected, now)
+			if sErr != nil {
+				log.Error("reap lease script failed, lease kept for retry",
+					"taskID", task.ID, logx.ErrKey, sErr)
+				break
+			}
+			switch status {
+			case 0:
+				// 租约已被并发回扫认领或续租未过期：无事可做。
+			case -1:
+				// retry_count 已被并发路径推进（如失败重试留下的增量）：
+				// 刷新期望值后再试，保证 deadMember 里的计数与脚本一致。
+				oldCount = count
 				continue
+			case 1:
+				task.RetryCount = int(count)
+				log.Warn("lease expired, task requeued", "taskID", task.ID, "retryCount", task.RetryCount)
+			case 2:
+				task.RetryCount = int(count)
+				// 判定「重试次数耗尽」**不能**再加 `task.MaxRetry > 0` 的守卫：
+				// MaxRetry<=0 时该守卫会让本分支永远不可达 ⇒ 租约到期后任务被
+				// 无限重投（既不进死信、也不停止）——而 worker 侧对同一份任务
+				// 早就判过「执行一次、不重试」了。
+				log.Error("lease requeue exhausted", "taskID", task.ID, "retryCount", task.RetryCount)
+				if b.onFailure != nil {
+					b.onFailure(task, pkgerrors.Newf("lease expired after %d attempts", task.RetryCount))
+				}
 			}
-			if b.onFailure != nil {
-				b.onFailure(task, pkgerrors.Newf("lease expired after %d attempts", task.RetryCount))
-			}
-			continue
+			break
 		}
-		// 回投 member 单源 canonicalMember（#188）：与 Send 产出同一字节串，
-		// 生产者同拍重发命中 ZAdd 的 score 更新而非新增条目。
-		data, err := b.canonicalMember(task)
-		if err != nil {
-			log.Error("reap marshal failed", "taskID", task.ID, logx.ErrKey, err)
-			continue
-		}
-		key := b.taskKey(task.ID)
-		// 回投 + 摘租约走原子脚本（#157）：「先回投成功再摘租约」由服务端保证
-		// （细节见 requeueLeaseScript 注释）——回投写失败时租约保留、下轮回扫
-		// 再投；不可用同一条 pipeline 的命令顺序冒充原子面：非 MULTI/EXEC
-		// 逐条独立执行，「ZAdd 失败 + ZRem 成功」⇒ 两处皆空、永久丢失。
-		if err := requeueLeaseScript.Run(ctx, b.client, []string{key, pkey},
-			task.EndTime, data, member).Err(); err != nil {
-			log.Error("reap requeue failed", "taskID", task.ID, logx.ErrKey, err)
-			continue
-		}
-		log.Warn("lease expired, task requeued", "taskID", task.ID, "retryCount", task.RetryCount)
 	}
+}
+
+// reapLeaseAtomic 执行单条任务的租约回扫原子脚本。
+func (b *RedisBackend) reapLeaseAtomic(ctx context.Context, task *timertask.Task, leaseMember, requeueMember, deadMember string, expected, now int64) (status, count int64, err error) {
+	res, err := reapLeaseScript.Run(ctx, b.client, []string{
+		b.processingKey(),
+		b.taskKey(task.ID),
+		b.retryCountKey(),
+		fmt.Sprintf(deadLetterKey, b.buzType),
+	},
+		leaseMember, now, b.retryCountField(task), expected, task.MaxRetry,
+		task.EndTime, requeueMember, deadMember, now, deadLetterMaxLen,
+	).Slice()
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(res) < 2 {
+		return 0, 0, pkgerrors.Newf("reap lease script returned %d values, want 2", len(res))
+	}
+	status, ok := res[0].(int64)
+	if !ok {
+		return 0, 0, pkgerrors.Newf("reap lease script status type %T", res[0])
+	}
+	count, ok = res[1].(int64)
+	if !ok {
+		return 0, 0, pkgerrors.Newf("reap lease script count type %T", res[1])
+	}
+	return status, count, nil
+}
+
+// reapPoisonLease 执行毒丸租约原子回扫脚本。
+func (b *RedisBackend) reapPoisonLease(ctx context.Context, member string, now int64) error {
+	return reapPoisonLeaseScript.Run(ctx, b.client, []string{
+		b.processingKey(),
+		fmt.Sprintf(deadLetterKey, b.buzType),
+	}, member, now, now, deadLetterMaxLen).Err()
 }
 
 // requeueLeasesOnShutdown 停机时把本地 processing 中属于本进程可能未完成的
@@ -361,10 +488,8 @@ func (b *RedisBackend) reapLoop(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			b.requeueLeasesOnShutdown()
 			return
 		case <-b.stopChan:
-			b.requeueLeasesOnShutdown()
 			return
 		case <-ticker.C:
 			b.reapExpiredLeases(ctx)
