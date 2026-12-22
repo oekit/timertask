@@ -225,72 +225,95 @@ func (s *Scheduler) Reconcile(entries []Entry) error {
 		seen[id] = true
 	}
 
-	// 锁外解析期望集里的 spec：只解析「需要安装/重装」的条目——指纹未变
-	// 的条目是幂等空操作，注册时已校验过，无须重验。
-	type install struct {
-		key   string
-		spec  string
-		fp    string
-		fn    Task
-		sched cron.Schedule
+	type prepared struct {
+		entry    Entry
+		fp       string
+		sched    cron.Schedule
+		parseErr error
 	}
-	installs := make([]install, 0, len(entries))
-	var errs []error
+	// 锁外解析期望集里的 spec：**每条非 nil Task 的期望条目都预先解析**，
+	// 不只解析当前看起来有变化的条目——锁内复核可能发现某条「原本未变」
+	// 的 key 已被并发 Unschedule/Install 摘掉或改掉，此时必须立刻安装；
+	// 若那时才解析会持有 s.mu 做可能阻塞的解析（测试钩子/长表达式），与
+	// 并发变更路径互锁。Task 为 nil 的条目无需 schedule（未变幂等放行，
+	// 需安装时报 ErrNilTask，保持失败语义）。
+	preps := make([]prepared, len(entries))
 	for i := range entries {
 		en := entries[i]
-		fp := deriveFingerprint(en.Spec, en.Fingerprint)
-		s.mu.Lock()
-		cur := s.keyed[en.Key]
-		unchanged := cur != nil && cur.spec == en.Spec && cur.fingerprint == fp
-		s.mu.Unlock()
-		if unchanged {
-			continue
+		p := prepared{entry: en, fp: deriveFingerprint(en.Spec, en.Fingerprint)}
+		if en.Task != nil {
+			p.sched, p.parseErr = s.parseSpec(en.Spec)
 		}
-		if en.Task == nil {
-			errs = append(errs, pkgerrors.Wrapf(ErrNilTask, "local: reconcile %q", en.Key))
-			continue
-		}
-		sched, err := s.parseSpec(en.Spec)
-		if err != nil {
-			errs = append(errs, pkgerrors.Wrapf(err, "local: reconcile %q: parse cron %q", en.Key, en.Spec))
-			continue
-		}
-		if err := s.checkSatisfiable(sched); err != nil {
-			errs = append(errs, fmt.Errorf("%w: reconcile %q: %q", err, en.Key, en.Spec))
-			continue
-		}
-		installs = append(installs, install{key: en.Key, spec: en.Spec, fp: fp, fn: en.Task, sched: sched})
+		preps[i] = p
 	}
 
-	// 单次持锁内完成全部 upsert 与移除：收敛原子，等待者看不到中间态。
+	var errs []error
 	s.mu.Lock()
 	if s.stopped {
+		// 与旧口径一致：先收集无效条目的错误，再叠加 ErrSchedulerStopped；
+		// 停机态不做任何变更。
+		for i := range preps {
+			p := &preps[i]
+			en := p.entry
+			if en.Task == nil {
+				errs = append(errs, pkgerrors.Wrapf(ErrNilTask, "local: reconcile %q", en.Key))
+				continue
+			}
+			if p.parseErr != nil {
+				errs = append(errs, pkgerrors.Wrapf(p.parseErr, "local: reconcile %q: parse cron %q", en.Key, en.Spec))
+				continue
+			}
+			if err := s.checkSatisfiable(p.sched); err != nil {
+				errs = append(errs, fmt.Errorf("%w: reconcile %q: %q", err, en.Key, en.Spec))
+			}
+		}
 		s.mu.Unlock()
 		errs = append(errs, ErrSchedulerStopped)
 		return errors.Join(errs...)
 	}
+
 	started := s.started
 	var closeOlds []*entry
-	news := make([]*entry, 0, len(installs))
-	for _, in := range installs {
-		old := s.keyed[in.key]
-		if old != nil && old.spec == in.spec && old.fingerprint == in.fp {
-			continue // 锁内复核：并发方已装上同指纹 ⇒ 幂等空操作
+	news := make([]*entry, 0, len(preps))
+	// 单次持锁内完成「逐期望 key 复核当前状态 + 收敛」：并发
+	// Unschedule/Install 若在锁外解析窗口穿插，这里按锁内最新状态重新
+	// 判定——缺失或 spec/指纹变化就安装，不再沿用锁外预判（旧实现在锁外
+	// 判 unchanged 后跳过，并发 Unschedule 会让该 key 永久丢失收敛）。
+	for i := range preps {
+		p := &preps[i]
+		en := p.entry
+		cur := s.keyed[en.Key]
+		if cur != nil && cur.spec == en.Spec && cur.fingerprint == p.fp {
+			continue // 锁内复核：已装上同指纹 ⇒ 幂等空操作
 		}
-		if old != nil {
-			delete(s.keyed, in.key)
-			closeOlds = append(closeOlds, old)
+		// 需要安装/重装。校验失败语义：错误逐条汇总，既有注册原样保留
+		// （不摘旧装不上）。
+		if en.Task == nil {
+			errs = append(errs, pkgerrors.Wrapf(ErrNilTask, "local: reconcile %q", en.Key))
+			continue
+		}
+		if p.parseErr != nil {
+			errs = append(errs, pkgerrors.Wrapf(p.parseErr, "local: reconcile %q: parse cron %q", en.Key, en.Spec))
+			continue
+		}
+		if err := s.checkSatisfiable(p.sched); err != nil {
+			errs = append(errs, fmt.Errorf("%w: reconcile %q: %q", err, en.Key, en.Spec))
+			continue
+		}
+		if cur != nil {
+			delete(s.keyed, en.Key)
+			closeOlds = append(closeOlds, cur)
 		}
 		e := &entry{
-			spec:        in.spec,
-			schedule:    in.sched,
-			task:        in.fn,
-			key:         in.key,
-			fingerprint: in.fp,
-			lastFire:    alignedBase(in.sched, s.clock.Now()),
+			spec:        en.Spec,
+			schedule:    p.sched,
+			task:        en.Task,
+			key:         en.Key,
+			fingerprint: p.fp,
+			lastFire:    alignedBase(p.sched, s.clock.Now()),
 		}
 		e.cond = sync.NewCond(&e.mu)
-		s.keyed[in.key] = e
+		s.keyed[en.Key] = e
 		news = append(news, e)
 		if started {
 			s.addRunnerLocked()

@@ -127,6 +127,10 @@ type RedisBackend struct {
 	// 随机选）——回灌排水结束后迟到入队的 claim 留在 localQueue 里无人消费，
 	// at-most-once 永久丢任务、at-least-once 白等一个 visibilityTimeout。
 	consumeWG sync.WaitGroup
+	// reapWG 等租约回扫循环退出（#深挖）：停机回扫只保留 Start 一个入口——
+	// drainWorkers 后 join reapWG 再调 requeueLeasesOnShutdown，避免 Start
+	// 与 reapLoop 的退出分支并发各跑一遍回扫（旧实现双入口无 join）。
+	reapWG sync.WaitGroup
 	// st 是 Start 的状态机（#124），语义与 LocalBackend 一致，检查面单源
 	// timertask.StartState（#262），由 mu 保护：stopChan 关闭后不重建，不做
 	// 状态机的话二次 Start 会拉起一组立刻哑火的消费者（本实例消费吞吐静默
@@ -315,7 +319,11 @@ func (b *RedisBackend) Start(ctx context.Context) error {
 
 	// at-least-once：启动租约回扫——崩溃实例未 Ack 的租约到期后由本循环捡回重投
 	if b.delivery == timertask.DeliveryAtLeastOnce {
-		async.GoSafe(func() { b.reapLoop(ctx) })
+		b.reapWG.Add(1)
+		async.GoSafe(func() {
+			defer b.reapWG.Done()
+			b.reapLoop(ctx)
+		})
 	}
 
 	// 启动本地 Worker 池
@@ -332,8 +340,17 @@ func (b *RedisBackend) Start(ctx context.Context) error {
 	// 优雅停机：先 close(stopChan) 让 worker 在任务边界退出，再回灌本地队列。
 	// 顺序颠倒时 worker 可在回灌的同时用已取消的 ctx 抢跑任务——handler 立刻
 	// 失败、重试全败，从未真正处理的任务被写进死信 ZSet（假死信）。
-	// stopOnce 防二次 Start 重复 close panic（与 LocalBackend 对称）。
-	b.stopOnce.Do(func() { close(b.stopChan) })
+	// #292/#深挖：停机中状态与 close(stopChan) 同一临界段登记（与
+	// LocalBackend 对称）——stopChan 关闭后消费循环已退出，窗口内 Send 若
+	// 只看 st.stopped（Start 返回后才置位）会返回 nil 并把任务写进无人消费的
+	// Redis 队列制造「提交成功」假象；stopping 让 Send 立即 ErrBackendStopped。
+	// stopOnce 防二次 Start 重复 close panic。
+	b.stopOnce.Do(func() {
+		b.mu.Lock()
+		b.st.MarkStoppingLocked()
+		close(b.stopChan)
+		b.mu.Unlock()
+	})
 	// #292：先 join 消费循环再排水/回灌。consumeRemoteOnce 可能在 claim
 	// （deleteScript 已原子删除分片 / claimLeaseScript 已移入租约集）之后才
 	// 走到入队 select——localQueue 有空间时它与已关闭的 stopChan 同时就绪，
@@ -359,8 +376,14 @@ func (b *RedisBackend) Start(ctx context.Context) error {
 		log.Warn("worker drain grace exceeded on shutdown, proceeding with requeue", "grace", timertask.DefaultShutdownDrainGrace)
 	}
 	b.requeuePendingOnShutdown()
-	// at-least-once：停机同步补一轮租约回扫（reapLoop 内也会做，这里兜底时序竞态）
+	// at-least-once：停机租约回扫唯一入口（#深挖）——先 join reapLoop
+	// （有界宽限，避免回扫循环仍在跑 tick 时与本次回扫并发/泄漏），再由
+	// Start 同步补一轮租约回扫；reapLoop 的退出分支不再重复调用。
 	if b.delivery == timertask.DeliveryAtLeastOnce {
+		if !timertask.DrainWorkers(&b.reapWG, timertask.DefaultShutdownDrainGrace) {
+			log.Warn("reap loop join grace exceeded on shutdown, proceeding with lease rescan",
+				"grace", timertask.DefaultShutdownDrainGrace)
+		}
 		b.requeueLeasesOnShutdown()
 	}
 	// #124：停机收尾完成后登记 stopped——此后的二次 Start / Send 都显式报错

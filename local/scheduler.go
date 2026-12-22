@@ -123,6 +123,10 @@ type Scheduler struct {
 	log   *slog.Logger
 	clock Clock
 
+	// parseSpecHook 是测试可注入的 spec 解析钩子（nil 走真实 cron.Parse）。
+	// 并发 Reconcile 测试用它在锁外解析窗口上建立确定性交错（#深挖）。
+	parseSpecHook func(spec string) (cron.Schedule, error)
+
 	mu      sync.Mutex
 	entries map[string]*entry
 	// keyed 是业务键形态的注册表（#129，ScheduleFor/UnscheduleFor/Reconcile）：
@@ -502,6 +506,9 @@ func alignedBase(sched cron.Schedule, now time.Time) time.Time {
 // ScheduleFor / Reconcile 三处连抄「解析 + Location 注入」段）。
 // 返回未包装的解析错误——错误上下文（spec/key）由调用点按各自口径包装。
 func (s *Scheduler) parseSpec(spec string) (cron.Schedule, error) {
+	if s.parseSpecHook != nil {
+		return s.parseSpecHook(spec)
+	}
 	sched, err := cron.Parse(spec)
 	if err != nil {
 		return nil, err
