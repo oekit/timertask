@@ -30,8 +30,8 @@ type Entry struct {
 	//     也按「被编辑过」重装（从新基准起算，zeus taskFingerprint 语义）。
 	//
 	// 注意指纹构成是调用方的契约选择：含 updatedAt 时「改任务元数据」
-	// 也会重装、@every 触发基准随之重置（刻意语义——编辑过就该从新基准
-	// 起算）；只想「行为变更才重装」就把指纹定为 表达式+状态 的哈希。
+	// 也会重装（换装新 Task）；@every 自 #412 起对齐 epoch 网格，同 spec
+	// 重装不改变相位；只想「行为变更才重装」就把指纹定为 表达式+状态 的哈希。
 	Fingerprint string
 	Task        Task
 }
@@ -54,15 +54,13 @@ func deriveFingerprint(spec, fingerprint string) string {
 // 语义（指纹幂等，zeus 实证的同款防呆）：
 //
 //   - key 未注册 ⇒ 安装（Task 必填）；
-//   - key 已注册且 spec 未变 ⇒ **幂等空操作**——不重装、不重置触发基准。
-//     重装会把 entry 的 lastFire 重置到此刻：@every 解析为
-//     ConstantDelaySchedule（相对基准的固定间隔），「周期性重装」会把间隔
-//     长于重装周期的任务的下次触发时间不断往后推——任务永不执行。因此
-//     **换任务函数（Task 不可比）请先 UnscheduleFor 再 ScheduleFor**，
-//     同 spec 重复调用本函数不会生效；
+//   - key 已注册且 spec 未变 ⇒ **幂等空操作**——不重装（Task 以首次注册
+//     为准，nil 亦放行）。@every 自 #412 起触发点对齐 epoch 网格，同 spec
+//     重装也不改变相位；**换任务函数请先 UnscheduleFor 再 ScheduleFor**
+//     （Task 不可比），或变更指纹触发重装；
 //   - key 已注册且 spec 变化 ⇒ 摘旧装新（Task 必填）：旧表达式立即停止
-//     触发（正在执行的旧任务不打断，与 Unschedule 语义一致），新表达式从
-//     注册时刻起算。
+//     触发（正在执行的旧任务不打断，与 Unschedule 语义一致），新表达式按
+//     自己的表达式/网格相位起算。
 //
 // 本函数等价 InstallFor(key, spec, "", fn)——diff 只看表达式（缺省指纹）。
 // 需要「spec 未变而指纹变化也重装」的指纹语义（调度平台/动态装配形态，
@@ -141,7 +139,7 @@ func (s *Scheduler) InstallFor(key, spec, fingerprint string, fn Task) error {
 		task:        fn,
 		key:         key,
 		fingerprint: fp,
-		lastFire:    s.clock.Now(),
+		lastFire:    alignedBase(sched, s.clock.Now()),
 	}
 	e.cond = sync.NewCond(&e.mu)
 	s.keyed[key] = e
@@ -289,7 +287,7 @@ func (s *Scheduler) Reconcile(entries []Entry) error {
 			task:        in.fn,
 			key:         in.key,
 			fingerprint: in.fp,
-			lastFire:    s.clock.Now(),
+			lastFire:    alignedBase(in.sched, s.clock.Now()),
 		}
 		e.cond = sync.NewCond(&e.mu)
 		s.keyed[in.key] = e

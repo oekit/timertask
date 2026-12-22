@@ -212,7 +212,7 @@ func (s *Scheduler) Schedule(spec string, fn Task) error {
 		spec:     spec,
 		schedule: sched,
 		task:     fn,
-		lastFire: s.clock.Now(),
+		lastFire: alignedBase(sched, s.clock.Now()),
 	}
 	e.cond = sync.NewCond(&e.mu)
 	s.entries[spec] = e
@@ -462,6 +462,40 @@ func (s *Scheduler) execute(e *entry, at time.Time) {
 			s.log.Error("cron task failed", "spec", e.spec, "at", at, timertask.ErrKey, err)
 		}
 	}
+}
+
+// alignedBase 返回条目初始 lastFire 的相位基准（#412）。
+//
+// 间隔计划（@every 解析为 cron.ConstantDelaySchedule）对齐到以 Unix epoch
+// 为原点的固定网格（UTC 绝对时间）：多副本错开装配时刻也得到同一组触发点，
+// 触发点字符串/锁键/台账键随之跨副本一致，cron 包的跨实例互斥才能把同一
+// 拍合并为恰好一次执行（此前 lastFire=装配时刻 ⇒ 各副本相位永久错开 ⇒
+// 触发频率≈副本数×）。首个触发点 = 网格上严格晚于装配时刻的下一拍；
+// 固定字段 cron（SpecSchedule）本就按 wall-clock 表达式对齐，原样返回 now。
+func alignedBase(sched cron.Schedule, now time.Time) time.Time {
+	var delay time.Duration
+	switch sc := sched.(type) {
+	case cron.ConstantDelaySchedule:
+		delay = sc.Delay
+	case *cron.ConstantDelaySchedule:
+		if sc != nil {
+			delay = sc.Delay
+		}
+	default:
+		return now
+	}
+	if delay <= 0 {
+		return now
+	}
+	ns := now.UnixNano()
+	d := delay.Nanoseconds()
+	if rem := ns % d; rem != 0 {
+		if rem < 0 {
+			rem += d
+		}
+		ns -= rem
+	}
+	return time.Unix(0, ns)
 }
 
 // parseSpec 解析 cron spec 并注入调度器时区（#170 单源：此前 Schedule /

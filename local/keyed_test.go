@@ -294,7 +294,8 @@ func TestReconcile_Converges(t *testing.T) {
 	}
 
 	// 对账：期望集 = {b(未变), c(新增)}——a 消失 ⇒ 注销；b 未变 ⇒ 幂等
-	//（@every/固定周期均不重置）；c 安装（@every 4s，自 T+7 起算 ⇒ T+11）
+	//（@every/固定周期均不重置）；c 安装（@every 4s，#412 起对齐 epoch 网格，
+	//  T 本身是 4s 网格点 ⇒ T+7 装配后的下一拍是 T+8）
 	if err := s.Reconcile([]Entry{
 		{Key: "b", Spec: "*/7 * * * * *", Task: collectFires(mark, "b")},
 		{Key: "c", Spec: "@every 4s", Task: collectFires(mark, "c")},
@@ -302,13 +303,13 @@ func TestReconcile_Converges(t *testing.T) {
 		t.Fatalf("Reconcile: %v", err)
 	}
 
-	clock.Advance(4 * time.Second) // T+11：c@11；a 已注销（本会 a@10）；b 未到点（T+14）
-	if got := waitMark(t, mark, 2*time.Second); got != "c@11" {
-		t.Fatalf("标记 = %q，期望 c@11", got)
+	clock.Advance(4 * time.Second) // T+7 → T+11：c 的网格点 T+8；a 已注销（本会 a@10）；b 未到点（T+14）
+	if got := waitMark(t, mark, 2*time.Second); got != "c@8" {
+		t.Fatalf("标记 = %q，期望 c@8", got)
 	}
 	select {
 	case m := <-mark:
-		t.Fatalf("期望集外的 a 未注销或未变的 b 被重装：%q（期望只有 c@11）", m)
+		t.Fatalf("期望集外的 a 未注销或未变的 b 被重装：%q（期望只有 c@8）", m)
 	default:
 	}
 
@@ -319,9 +320,13 @@ func TestReconcile_Converges(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("重复 Reconcile: %v", err)
 	}
-	clock.Advance(3 * time.Second) // T+14：b@14（未重置）；c 的下一点 T+15 未到
-	if got := waitMark(t, mark, 2*time.Second); got != "b@14" {
-		t.Fatalf("标记 = %q，期望 b@14（重复对账不得重装 b）", got)
+	clock.Advance(3 * time.Second) // T+14：b@14（未重置）；c 的网格点 T+12 也已到
+	got := map[string]bool{}
+	for i := 0; i < 2; i++ {
+		got[waitMark(t, mark, 2*time.Second)] = true
+	}
+	if !got["b@14"] || !got["c@12"] {
+		t.Fatalf("标记集合 = %v，期望 {b@14, c@12}", got)
 	}
 	select {
 	case m := <-mark:
@@ -496,31 +501,30 @@ func TestInstallFor_FingerprintDiff_Reinstalls(t *testing.T) {
 	}
 	start(t, s)
 
-	// T+9（首触发 T+10 之前）：指纹变化 ⇒ 重装，基准重置到 T+9。
+	// T+9（首触发 T+10 之前）：指纹变化 ⇒ 重装并换新 fn（#412 起 @every 相位
+	// 对齐 epoch 网格，重装不改变网格拍点 ⇒ 仍在 T+10 触发，但执行的是 v2）。
 	clock.Advance(9 * time.Second)
 	if err := s.InstallFor("k", "@every 10s", "fp2", collectFires(mark, "v2")); err != nil {
 		t.Fatal(err)
 	}
-	// T+10：旧基准本会触发 v1@10；重装后基准=T+9，下一个点 T+19 ⇒ 不触发。
+	// T+10：网格拍点照常触发，且必须是重装后的新 fn（v2@10，不是旧 fn 的 v1@10）。
 	clock.Advance(1 * time.Second)
-	select {
-	case m := <-mark:
-		t.Fatalf("指纹变化重装后旧触发基准未重置：%q（期望静默到 T+19）", m)
-	case <-time.After(200 * time.Millisecond):
+	if got := waitMark(t, mark, 2*time.Second); got != "v2@10" {
+		t.Fatalf("重装后触发标记 = %q，期望 v2@10（新 fn 换装生效）", got)
 	}
-	// T+19：新任务函数从新基准触发。
-	clock.Advance(9 * time.Second)
-	if got := waitMark(t, mark, 2*time.Second); got != "v2@19" {
-		t.Fatalf("重装后触发标记 = %q，期望 v2@19（新 fn + 新基准）", got)
+	// 下一次网格拍点 T+20 仍由 v2 执行。
+	clock.Advance(10 * time.Second)
+	if got := waitMark(t, mark, 2*time.Second); got != "v2@20" {
+		t.Fatalf("重装后下一拍标记 = %q，期望 v2@20", got)
 	}
 
 	// 同指纹重复安装：幂等空操作——v3 不得替换 v2（Task 以首次注册为准）。
 	if err := s.InstallFor("k", "@every 10s", "fp2", collectFires(mark, "v3")); err != nil {
 		t.Fatalf("同指纹重复安装应幂等成功: %v", err)
 	}
-	clock.Advance(10 * time.Second) // T+29
-	if got := waitMark(t, mark, 2*time.Second); got != "v2@29" {
-		t.Fatalf("指纹未变时 Task 不应被替换：标记 = %q，期望 v2@29", got)
+	clock.Advance(10 * time.Second) // T+30
+	if got := waitMark(t, mark, 2*time.Second); got != "v2@30" {
+		t.Fatalf("指纹未变时 Task 不应被替换：标记 = %q，期望 v2@30", got)
 	}
 }
 
@@ -573,21 +577,21 @@ func TestReconcile_EntryFingerprint(t *testing.T) {
 		t.Fatalf("首次触发 = %q，期望 a1@5", got)
 	}
 
-	// spec 变化、指纹未变：仍收敛到期望 spec（重装，基准 T+5 ⇒ 下一点 T+11）。
+	// spec 变化、指纹未变：仍收敛到期望 spec（@every 6s 网格：T+5 之后下一拍 T+6）。
 	if err := s.Reconcile([]Entry{
 		{Key: "a", Spec: "@every 6s", Fingerprint: "fp1", Task: collectFires(mark, "a2")},
 	}); err != nil {
 		t.Fatalf("Reconcile(spec 变): %v", err)
 	}
-	clock.Advance(5 * time.Second) // T+10：旧 spec 本会触发
+	clock.Advance(1 * time.Second) // T+6：新 spec 的网格拍点
+	if got := waitMark(t, mark, 2*time.Second); got != "a2@6" {
+		t.Fatalf("标记 = %q，期望 a2@6（新 spec + 新 fn）", got)
+	}
+	clock.Advance(4 * time.Second) // T+10：旧 @every 5s 本会触发
 	select {
 	case m := <-mark:
 		t.Fatalf("spec 变更后旧 spec 仍触发：%q（期望收敛到 @every 6s）", m)
 	case <-time.After(200 * time.Millisecond):
-	}
-	clock.Advance(1 * time.Second) // T+11
-	if got := waitMark(t, mark, 2*time.Second); got != "a2@11" {
-		t.Fatalf("标记 = %q，期望 a2@11（新 spec + 新 fn）", got)
 	}
 
 	// 指纹未变：幂等空操作（fn 以首次注册为准）；指纹变化：重装换 fn。
@@ -601,9 +605,9 @@ func TestReconcile_EntryFingerprint(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Reconcile(指纹变): %v", err)
 	}
-	clock.Advance(6 * time.Second) // T+17（基准 T+11 + 6s）
-	if got := waitMark(t, mark, 2*time.Second); got != "a3@17" {
-		t.Fatalf("标记 = %q，期望 a3@17（指纹变化重装换 fn、基准未因幂等轮后移）", got)
+	clock.Advance(2 * time.Second) // T+12：6s 网格下一拍
+	if got := waitMark(t, mark, 2*time.Second); got != "a3@12" {
+		t.Fatalf("标记 = %q，期望 a3@12（指纹变化重装换 fn）", got)
 	}
 	select {
 	case m := <-mark:

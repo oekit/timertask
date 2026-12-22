@@ -216,9 +216,11 @@ func TestReconcile_UnchangedFingerprintKeepsTriggerBase(t *testing.T) {
 	}
 }
 
-// TestReconcile_FingerprintChangeReinstalls 指纹变化 ⇒ 摘旧装新：计划被
-// 编辑过，从新基准起算（zeus taskFingerprint 语义）。
-func TestReconcile_FingerprintChangeReinstalls(t *testing.T) {
+// TestReconcile_FingerprintChangeKeepsGridPhase 指纹变化 ⇒ 摘旧装新（zeus
+// taskFingerprint 语义），但 #412 起 @every 触发点对齐 epoch 网格：同 spec
+// 重装不改变相位，仍落在同一组网格拍点（t0+1m、t0+2m…），不出现 30s 偏移
+// 或同拍双跑。
+func TestReconcile_FingerprintChangeKeepsGridPhase(t *testing.T) {
 	probe := newExecProbe()
 	s, clock := newTestScheduler(t, probe.exec)
 	if err := s.Reconcile(context.Background(), []Plan{
@@ -232,16 +234,19 @@ func TestReconcile_FingerprintChangeReinstalls(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Reconcile(指纹变化): %v", err)
 	}
-	clock.Advance(30 * time.Second) // t0+1m：基准已重置到 t0+30s ⇒ 此刻不触发
+	clock.Advance(30 * time.Second) // t0+1m：网格拍点照常触发
+	if got := waitCalls(t, probe.ch, 1); got[0] != "t1@2026-11-11T00:01:00Z" {
+		t.Fatalf("重装后网格拍点不符: %q", got[0])
+	}
+	clock.Advance(30 * time.Second) // t0+1m30s：不得出现旧语义的相对相位触发
 	select {
 	case got := <-probe.ch:
-		t.Fatalf("重装后基准=t0+30s，t0+1m 不该触发: %q", got)
+		t.Fatalf("重装后不得偏离网格拍点: %q", got)
 	case <-time.After(200 * time.Millisecond):
 	}
-	clock.Advance(30 * time.Second) // t0+1m30s：新基准的首个触发点
-	got := waitCalls(t, probe.ch, 1)
-	if got[0] != "t1@2026-11-11T00:01:30Z" {
-		t.Fatalf("重装后的触发点不符: %q", got[0])
+	clock.Advance(30 * time.Second) // t0+2m：下一网格拍点
+	if got := waitCalls(t, probe.ch, 1); got[0] != "t1@2026-11-11T00:02:00Z" {
+		t.Fatalf("重装后下一拍不符: %q", got[0])
 	}
 }
 
@@ -529,6 +534,85 @@ func TestMultiInstance_MutexArbitrates(t *testing.T) {
 	}
 	if recs[0].Instance == recs[1].Instance {
 		t.Fatalf("台账应可归因到不同实例: %+v", recs)
+	}
+}
+
+// TestMultiInstance_StaggeredReplicasShareTriggerGrid 回归 #412：两个副本
+// 错开装配（同 @every 30s 计划，i1 在 T 装配、i2 在 T+7s 装配），修复前
+// 相位各自从装配时刻起算 ⇒ 触发点不同（锁键不同）⇒ 每拍两副本各执行一次
+// （频率≈副本数×）；对齐 epoch 网格后两副本同拍、共享锁键裁决 ⇒ 每拍恰好
+// 一次执行 + 一次让位。
+func TestMultiInstance_StaggeredReplicasShareTriggerGrid(t *testing.T) {
+	epoch := testEpoch()
+	clock1 := local.NewFakeClock(epoch)
+	clock2 := local.NewFakeClock(epoch.Add(7 * time.Second))
+	shared := NewLocalMutex(clock1)
+	recCh := make(chan RunRecord, 8)
+	var execCount atomic.Int64
+	exec := func(_ context.Context, _, _ string) error {
+		execCount.Add(1)
+		return nil
+	}
+	newInst := func(clock local.Clock, name string) *Scheduler {
+		return New(exec,
+			WithClock(clock),
+			WithMutex(shared),
+			WithLedger(chanLedger{ch: recCh}),
+			WithInstance(name),
+		)
+	}
+	s1 := newInst(clock1, "i1")
+	s2 := newInst(clock2, "i2")
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = s1.Close(ctx)
+		_ = s2.Close(ctx)
+	})
+
+	plans := []Plan{{ID: "t1", Spec: "@every 30s", Fingerprint: "fp1", Enabled: true}}
+	if err := s1.Reconcile(context.Background(), plans); err != nil {
+		t.Fatalf("s1 Reconcile: %v", err)
+	}
+	if err := s2.Reconcile(context.Background(), plans); err != nil {
+		t.Fatalf("s2 Reconcile: %v", err)
+	}
+
+	// i1 推进到 T+30 网格拍；i2（起点 T+7）推进 23s 到同一绝对时刻 T+30。
+	clock1.Advance(30 * time.Second)
+	var recs []RunRecord
+	timer := time.After(3 * time.Second)
+	select {
+	case rec := <-recCh:
+		recs = append(recs, rec)
+	case <-timer:
+		t.Fatal("timeout: i1 未在 T+30 触发")
+	}
+	clock2.Advance(23 * time.Second)
+	for len(recs) < 2 {
+		select {
+		case rec := <-recCh:
+			recs = append(recs, rec)
+		case <-timer:
+			t.Fatalf("timeout: i2 未在 T+30 触发, got %+v", recs)
+		}
+	}
+	if got := execCount.Load(); got != 1 {
+		t.Fatalf("同拍应恰好一次执行（#412 修复前会 2 次）, got %d", got)
+	}
+	var executed, skipped int
+	for _, rec := range recs {
+		if rec.Trigger != "2026-11-11T00:00:30Z" {
+			t.Fatalf("两副本应同触发起始点（epoch 网格）: %+v", rec)
+		}
+		if rec.Skipped {
+			skipped++
+		} else {
+			executed++
+		}
+	}
+	if executed != 1 || skipped != 1 {
+		t.Fatalf("恰好一次执行 + 一次让位, got executed=%d skipped=%d", executed, skipped)
 	}
 }
 
@@ -838,21 +922,26 @@ func TestReconcile_SpecChangeWithStaleFingerprintReinstalls(t *testing.T) {
 		t.Fatalf("首触发不符: %q", got)
 	}
 
-	// spec 变为 @every 2m、指纹未变：重装（基准 = T+1m ⇒ 首触发 T+3m）。
+	// spec 变为 @every 90s、指纹未变：重装（#412 网格对齐：T+1m 装配后首拍
+	// T+1m30s；旧 @every 1m 本会在 T+2m 触发）。
 	if err := s.Reconcile(context.Background(), []Plan{
-		{ID: "t1", Spec: "@every 2m", Fingerprint: "fp1", Enabled: true},
+		{ID: "t1", Spec: "@every 90s", Fingerprint: "fp1", Enabled: true},
 	}); err != nil {
 		t.Fatalf("Reconcile(spec 变): %v", err)
 	}
-	clock.Advance(time.Minute) // T+2m：旧 spec 本会触发（幂等挡住时的漂移形态）
+	clock.Advance(30 * time.Second) // T+1m30s：新 spec 网格首拍
+	if got := waitCalls(t, probe.ch, 1)[0]; got != "t1@2026-11-11T00:01:30Z" {
+		t.Fatalf("新 spec 未生效: %q", got)
+	}
+	clock.Advance(30 * time.Second) // T+2m：旧 spec 本会触发（幂等挡住时的漂移形态）
 	select {
 	case got := <-probe.ch:
-		t.Fatalf("spec 变更未生效（旧实现指纹未变幂等挡住）：%q", got)
+		t.Fatalf("spec 变更未生效（旧 spec 仍触发）：%q", got)
 	case <-time.After(200 * time.Millisecond):
 	}
-	clock.Advance(time.Minute) // T+3m：新 spec 从新基准的首触发
+	clock.Advance(time.Minute) // T+3m：@every 90s 下一网格拍点
 	if got := waitCalls(t, probe.ch, 1)[0]; got != "t1@2026-11-11T00:03:00Z" {
-		t.Fatalf("新 spec 未生效: %q", got)
+		t.Fatalf("新 spec 后续拍点不符: %q", got)
 	}
 }
 
