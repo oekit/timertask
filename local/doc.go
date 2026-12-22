@@ -37,6 +37,18 @@
 //     （任务可自行感知并尽快退出），未开始的触发被丢弃。
 //   - 两种情况下「未开始的触发」都会被丢弃——本地调度器不持久化。
 //
+// # 间隔计划（@every）的相位（#412）
+//
+// @every 解析为 ConstantDelaySchedule（固定间隔）。调度器把它的触发点对齐到
+// 以 Unix epoch（UTC）为原点的固定网格（delay 的整数倍，如 @every 30s 落在
+// 每分 :00/:30）：首个触发点 = 网格上严格晚于装配时刻的下一拍。因此：
+//
+//   - 多副本错开启动/装配同一 spec，仍得到完全相同的触发点序列——配合
+//     cron 包的跨实例互斥（锁键 = planID + 触发点）同一拍只执行一次；
+//     此前相位按各副本装配时刻起算，副本间相位永久错开，频率≈副本数×；
+//   - 装配/重启不补跑装配前错过的网格拍点（从网格基准起算），CatchUp 语义同前；
+//   - 固定字段 cron（* * * * * / 0 3 * * *）本就按 wall-clock 表达式对齐，不受影响。
+//
 // 重复注册：
 //
 //   - 同一个 spec 重复 Schedule 返回 ErrDuplicateSpec（不静默覆盖：
@@ -56,10 +68,11 @@
 //			{Key: "task-43", Spec: "@every 30s", Task: fn2},
 //		})
 //
-//	  - 同 key 同 spec 重复 upsert 是**幂等空操作**（不重装、不重置触发基准）
-//	    ——@every 解析为相对间隔（ConstantDelaySchedule），周期性重装会把
-//	    下次触发时间不断后移，间隔长于重装周期的任务永不执行。换任务函数
-//	    请先 UnscheduleFor（Task 不可比，指纹只含 spec）；
+//	  - 同 key 同 spec 重复 upsert 是**幂等空操作**（不重装，Task 以首次注册
+//	    为准）。@every 自 #412 起触发点对齐 epoch 网格（见上文「间隔计划
+//	    （@every）的相位」），重装也不会改变相位；换任务函数请先
+//	    UnscheduleFor，或在 Reconcile 里变更指纹触发重装（Task 不可比，
+//	    指纹只含 spec）；
 //	  - Task 与 Reconcile 同口径（#155）：spec 未变的幂等空操作忽略 Task
 //	    （ScheduleFor(key, spec, nil) 的纯表达式 upsert 可用），需要安装/
 //	    重装（新 key / 改 spec）才要求 Task 非 nil；

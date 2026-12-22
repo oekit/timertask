@@ -22,7 +22,8 @@ go get github.com/oekit/timertask/redis@v0.5.1
 - **cron 周期调度**（子包 `timertask/local`）：按 cron 表达式触发任务，表达式解析复用
   [pkg/timex/cron](https://github.com/oekit/pkg)；假时钟驱动，触发点序列可确定性断言
 - **动态 cron 装配**（子包 `timertask/cron`）：运行期增删改计划（指纹 diff 增量重装，
-  不重置 @every 触发基准）+ 多实例执行互斥（slot 认领恰好一次，distlock 可选接入）+
+  不重置 @every 触发基准；@every 触发点对齐 UTC epoch 网格，多副本错开启动仍同拍合并）
+  + 多实例执行互斥（slot 认领恰好一次，distlock 可选接入）+
   运行台账（执行历史/结果可观测）
 - **Redis 后端**（嵌套模块 `timertask/redis`）：跨实例分片 + 可靠投递（租约 + Ack + 可见性超时）
 
