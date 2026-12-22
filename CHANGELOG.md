@@ -1,3 +1,13 @@
+## [redis/v0.5.2] — 2026-12-23
+
+- fix(redis): 租约回扫/死信/回投合并为同 hash-tag 原子 Lua 脚本；停机回扫去重；Start 停机窗口 MarkStoppingLocked
+fix(local): Scheduler.Reconcile 锁内复核期望 key 并收敛
+
+## [v0.6.6] — 2026-12-23
+
+- fix(redis): 租约回扫/死信/回投合并为同 hash-tag 原子 Lua 脚本；停机回扫去重；Start 停机窗口 MarkStoppingLocked
+fix(local): Scheduler.Reconcile 锁内复核期望 key 并收敛
+
 ## [v0.6.5] — 2026-12-22
 
 - fix(cron): @every 触发点对齐 UTC epoch 网格，多副本同拍经互斥合并（#412）
