@@ -1,3 +1,7 @@
+## [v0.6.5] — 2026-12-22
+
+- fix(cron): @every 触发点对齐 UTC epoch 网格，多副本同拍经互斥合并（#412）
+
 ## [v0.6.4] — 2026-12-10
 
 - feat(api-lifecycle): 根模块与 redis 嵌套模块接入 API 生命周期清单与门禁（--check-compat-doc）（#381）; ci(security): 启用 CodeQL 定时扫描（oekit/oekit#388）（#377）
