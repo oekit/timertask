@@ -892,8 +892,13 @@ func (b *RedisBackend) parseTask(data string) *timertask.Task {
 }
 
 // canonicalMember 把任务规范化为 ZSet member 字节串（#188 单源）：
-//   - MaxRetry 经 NormalizeRetry 归一（负数 = 不重试 ⇒ 0）后补缺省（0 = 未
-//     指定 ⇒ 后端默认，#75/#97）；
+//   - MaxRetry：0（未指定）⇒ 后端默认（#75/#97）；**负数原样保留**——
+//     此前先 NormalizeRetry（-1 ⇒ 0）再补缺省，三态塌成两态：显式「不重试」
+//     在 wire 上被烤成后端默认（如 3），worker 与租约回扫按 member 字节
+//     判预算 ⇒ 实际重试 3 次，违反接口契约「负数 = 只执行一次」（local
+//     后端无此问题——两后端语义分叉）。消费侧的归一（RunWithRetry 与
+//     reapExpiredLeases 各自 NormalizeRetry）不受影响；member 字节稳定性
+//     不受损（同一任务 → 同一字节串，负数也成立）。
 //   - CreateTime 钉为 EndTime（#75，member 里「创建时刻」不存在）；
 //   - RetryCount 归零（#188）——真实重试计数在 retry-count hash
 //     （redis_reliable.go），member 必须在任务整个生命周期内字节稳定：
@@ -902,12 +907,12 @@ func (b *RedisBackend) parseTask(data string) *timertask.Task {
 //     Send member」自此同一字节串，生产者 at-least-once 重发命中 ZAdd 的
 //     score 更新而非新增条目。
 //
-// 历史格式 member（含非零 retry_count 的旧版本写入）解析不受影响；升级窗口
-// 内「旧 member 未消费 + 新 member 重发」会短暂并存两条（重发与旧条目字节
-// 不同），随旧条目消费/撤销自然排空——升级说明见 issue #188。
+// 历史格式 member（含非零 retry_count 或被烤成默认值的负 MaxRetry 的旧版本
+// 写入）解析不受影响；升级窗口内「旧 member 未消费 + 新 member 重发」对
+// 负 MaxRetry 任务会短暂并存两条（重发与旧条目字节不同），随旧条目消费/
+// 撤销自然排空——升级说明见 issue #188。
 func (b *RedisBackend) canonicalMember(t *timertask.Task) (string, error) {
 	c := *t
-	timertask.NormalizeRetry(&c)
 	if c.MaxRetry == 0 {
 		c.MaxRetry = b.retryCount
 	}
