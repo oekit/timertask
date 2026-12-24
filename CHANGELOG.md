@@ -1,3 +1,9 @@
+## [redis/v0.5.3] — 2026-12-24
+
+- - fix(redis): canonicalMember 保留负 MaxRetry 三态——显式不重试（MaxRetry=-1）此前被先 NormalizeRetry 再补缺省烤成后端默认，member 字节上 max_retry=3，worker 与租约回扫按字节判预算 ⇒ 失败任务实际重试多次，违反接口三态契约且与 local 后端语义分叉（#425）；随附 wire 兼容 golden 测试（旧字节解码 + 零值键集合门禁 + 三态钉 + 字节稳定 + 往返闭环）
+
+关联问题单：timertask#425。
+
 ## [redis/v0.5.2] — 2026-12-23
 
 - fix(redis): 租约回扫/死信/回投合并为同 hash-tag 原子 Lua 脚本；停机回扫去重；Start 停机窗口 MarkStoppingLocked
