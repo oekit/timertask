@@ -175,6 +175,19 @@ func (s *Scheduler) InstalledKeys() []string {
 	return keys
 }
 
+// InstalledFingerprint 返回业务键条目的当前 diff 指纹（#435）：cron 的接管
+// 重试在触发前据此复核「计划仍在注册表且指纹未变」，Remove 或换装后丢弃已
+// 排定的重试。key 不存在时返回 ("", false)。
+func (s *Scheduler) InstalledFingerprint(key string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.keyed[key]
+	if !ok {
+		return "", false
+	}
+	return e.fingerprint, true
+}
+
 // UnscheduleFor 按业务键注销一个 cron 任务，返回是否确实移除了该任务。
 // 语义与 Unschedule 一致：正在执行的任务不会被中断（任务体可自行感知
 // ctx 取消）；未开始的触发被丢弃。

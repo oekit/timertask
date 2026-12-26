@@ -41,6 +41,7 @@
 //	{timertask.<buzType>}.shard.N        分片 ZSet
 //	{timertask.<buzType>}.processing     租约集
 //	{timertask.<buzType>}.retry_count    累计重试计数 hash
+//	{timertask.<buzType>}.trace          trace 透传 hash（field = member，仅启用 trace 面时使用）
 //	{timertask.<buzType>}.dead           死信 ZSet
 //	{timertask.<buzType>}.heartbeat      实例心跳/分片归属 ZSet
 //
@@ -82,10 +83,12 @@
 //
 // # 提交与撤销
 //
-//   - Send 的 ZSet member 是任务的规范化 JSON（CreateTime 钉为 EndTime）：
+//   - Send 的 ZSet member 是任务的规范化 JSON（CreateTime 钉为 EndTime；
+//     启用 trace 面时 TraceID 不进 member 去重身份，改存独立 trace hash）：
 //     同一任务同一 fire_ts 拍两次 Send = 同 member = ZSet 单条（ZAdd 更新
-//     score 而非新增），「同拍重发不双跑」是库内不变量。副作用：消费侧
-//     task.CreateTime == task.EndTime，需要真创建时刻的调用方自存业务字段。
+//     score 而非新增），「同拍重发不双跑」是库内不变量（换 trace 重发亦然，
+//     #433）。副作用：消费侧 task.CreateTime == task.EndTime，需要真创建时刻
+//     的调用方自存业务字段。
 //   - Remove(taskID, fireTS) 撤销尚未触发的条目（幂等，返回撤销数）；已
 //     claim / 重试中 / 已进死信的任务不受影响——撤销要赶在 fireTS 之前。
 //

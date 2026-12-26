@@ -13,8 +13,9 @@ import (
 type traceKeyRT struct{}
 
 // TestTaskTraceID_RedisRoundtrip 跨进程持久化契约（timertask#341）：Send 时
-// 提取器落的 TraceID 进 member JSON，claim 解码后仍在且经桥回注 handler
-// ctx——「触发链路 →（redis 中转）→ 执行日志」同源贯穿。
+// 提取器落的 TraceID 存独立 trace hash（#433 起不参与 member 去重身份），
+// claim 解码后按 member 恢复且经桥回注 handler ctx——「触发链路 →（redis
+// 中转）→ 执行日志」同源贯穿。
 func TestTaskTraceID_RedisRoundtrip(t *testing.T) {
 	mr := miniredis.RunT(t)
 	c := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})

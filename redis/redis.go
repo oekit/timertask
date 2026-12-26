@@ -30,6 +30,10 @@ const (
 	taskKeyPattern = "{timertask.%s}.shard.%d"
 	heartbeatKey   = "{timertask.%s}.heartbeat"
 	deadLetterKey  = "{timertask.%s}.dead"
+	// traceKeyPattern 是 trace 透传槽位的独立 hash（#433）：field = ZSet member
+	// 字节（去重身份，TraceID 不参与 member 序列化），value = TraceID。trace 是
+	// 引擎/调用方注入的非业务字段，不进去重身份——同拍重发换 trace 仍是同 member。
+	traceKeyPattern = "{timertask.%s}.trace"
 	// defaultBatch 单次扫描拉取的任务条数上限。
 	defaultBatch = 300
 	// deadLetterMaxLen 死信 ZSet 保留上限（按失败时间只保留最近 N 条），防止无限增长。
@@ -87,6 +91,12 @@ var deleteScript = goredis.NewScript(`
 
 var log = logx.Delegating("timertask/redis")
 
+// ErrNegativeEndTime 表示提交的任务 EndTime 为负（典型来源 time.Time{} 零值
+// 直接取 Unix()）。负 EndTime 的 score 落在消费/回扫扫描区间之外，任务会
+// 被接受并计入 PendingCount 却永不执行（静默永久丢失，#432）——Send 构造期
+// fail-fast 拒绝（对齐 timertask.ErrEmptyTaskID 的纪律）。
+var ErrNegativeEndTime = errors.New("timertask/redis: task EndTime must not be negative")
+
 // RedisBackend 是基于 Redis ZSet 的分布式延迟任务实现。
 type RedisBackend struct {
 	client     goredis.UniversalClient
@@ -98,8 +108,9 @@ type RedisBackend struct {
 	retryCount int
 	retryDelay time.Duration
 
-	// trace 透传（timertask#341）：Send 时提取落 member JSON（跨进程持久化
-	// 天然成立——Task 序列化带 trace_id）、processTask 时回注 handler ctx。
+	// trace 透传（timertask#341 / #433）：Send 时提取落独立 trace hash
+	// （跨进程持久化，键为 member 字节）、claim 后恢复进 task、processTask 时
+	// 回注 handler ctx；trace 不参与 member 去重身份（#433）。
 	traceExtractor func(ctx context.Context) string
 	traceBridge    func(ctx context.Context, traceID string) context.Context
 
@@ -202,9 +213,21 @@ func NewRedisBackend(buzType string, client goredis.UniversalClient, handler tim
 // 后端停机后（Start 已返回）返回 timertask.ErrBackendStopped（#124）：实例
 // 的消费循环已经退出，继续投递只会制造「写入成功、本实例零消费」的错觉；
 // 要继续投递请重建实例或换用存活实例。
+//
+// EndTime 为负（如 time.Time{} 零值取 Unix()）⇒ 返回 ErrNegativeEndTime
+// （#432）：负 score 不在到期扫描区间内，接受它等于静默永久丢失。
+//
+// trace 透传（#433）：启用 WithTraceExtractor/WithTraceBridge 时 TraceID 不
+// 参与 member 去重身份（member 不含 trace_id，trace 存独立 trace hash）——
+// 同一 Task 换 trace 重发仍是同 member（ZSet 单条，不双跑）。
 func (b *RedisBackend) Send(ctx context.Context, task *timertask.Task) error {
 	if task.ID == "" {
 		return timertask.ErrEmptyTaskID
+	}
+	// #432：负 EndTime 的 score 不在消费/回扫的扫描区间内（旧实现静默永久
+	// 丢失并计入 PendingCount）——构造期直接拒绝，不接收无法消费的任务。
+	if task.EndTime < 0 {
+		return ErrNegativeEndTime
 	}
 	b.mu.Lock()
 	stopped := b.st.StoppedLocked()
@@ -213,16 +236,16 @@ func (b *RedisBackend) Send(ctx context.Context, task *timertask.Task) error {
 		return timertask.ErrBackendStopped
 	}
 	// trace 透传（timertask#341）：调用方 ctx 有 trace 且任务未显式赋值时
-	// 提取落任务——canonicalMember 序列化带 trace_id，跨进程持久化。
+	// 提取落任务。
 	if task.TraceID == "" && b.traceExtractor != nil {
 		c := *task
 		c.TraceID = b.traceExtractor(ctx)
 		task = &c
 	}
 	// 规范化 member 单源 canonicalMember（#188）：补 MaxRetry 缺省、钉
-	// CreateTime=EndTime（#75）、RetryCount 归零（#188）——Send 与两条回投
-	// 路径（reapExpiredLeases / requeueClaim）共用同一产出，「同拍重发 =
-	// 同 member」自此跨租约周期成立。
+	// CreateTime=EndTime（#75）、RetryCount 归零（#188）、trace 不进去重身份
+	// （#433，trace 走独立 hash）——Send 与两条回投路径（reapExpiredLeases /
+	// requeueClaim）共用同一产出，「同拍重发 = 同 member」自此跨租约周期成立。
 	data, err := b.canonicalMember(task)
 	if err != nil {
 		return err
@@ -235,6 +258,13 @@ func (b *RedisBackend) Send(ctx context.Context, task *timertask.Task) error {
 	}).Result()
 	if err != nil {
 		return pkgerrors.Wrapf(err, "timertask: ZADD %s", key)
+	}
+	// #433：trace 持久化与去重身份解耦——member 不含 trace_id，trace 落独立
+	// hash（field=member 字节），claim 时按 member 恢复。
+	if b.traceExternalized() && task.TraceID != "" {
+		if err := b.client.HSet(ctx, b.traceKey(), data, task.TraceID).Err(); err != nil {
+			return pkgerrors.Wrapf(err, "timertask: HSET %s", b.traceKey())
+		}
 	}
 	log.Info("task scheduled", "taskID", task.ID, "endTime", task.EndTime)
 	return nil
@@ -276,6 +306,9 @@ func (b *RedisBackend) Remove(ctx context.Context, taskID string, endTS int64) (
 		n, err := b.client.ZRem(ctx, key, m).Result()
 		if err != nil {
 			return removed, pkgerrors.Wrapf(err, "timertask: ZREM %s", key)
+		}
+		if n > 0 {
+			b.hdelTrace(ctx, m)
 		}
 		removed += n
 	}
@@ -522,9 +555,10 @@ func (b *RedisBackend) consumeRemoteOnce(ctx context.Context) {
 	for _, shard := range shards {
 		key := b.shardKey(shard)
 
-		// 使用 Lua 脚本原子获取并删除到期任务
+		// 使用 Lua 脚本原子获取并删除到期任务（#432：下限 -inf——历史/直写
+		// 的负 EndTime 条目也属「已到期」，不能落在扫描区间外永不消费）
 		tasks, err := b.client.ZRangeByScore(ctx, key, &goredis.ZRangeBy{
-			Min:    "0",
+			Min:    "-inf",
 			Max:    strconv.FormatInt(now, 10),
 			Offset: 0,
 			Count:  defaultBatch,
@@ -572,6 +606,8 @@ func (b *RedisBackend) consumeRemoteOnce(ctx context.Context) {
 					log.Error("failed to parse task from ZSet, raw member sent to dead letter", "key", key)
 					continue
 				}
+				// #433：trace 走独立 hash——claim 解码后按 member 恢复进 task。
+				b.restoreTrace(ctx, task, data)
 				// 推入本地队列
 				select {
 				case b.localQueue <- &claim{task: task, member: data}:
@@ -670,13 +706,25 @@ func (b *RedisBackend) processTask(ctx context.Context, c *claim) {
 	// 或 requeueLeasesOnShutdown（停机）捡回重投。
 	terminal := false
 	defer func() {
-		if terminal && b.delivery == timertask.DeliveryAtLeastOnce {
+		if !terminal {
+			return
+		}
+		if b.delivery == timertask.DeliveryAtLeastOnce {
 			// 成功或已进死信的终态：释放租约。
 			// Ack 带限时：它在**收尾路径**上，Redis 黑洞时无界的调用会把
 			// worker 挂住 ⇒ worker 池被拖垮、优雅停机卡住。
 			// 超窗按 best-effort 语义放弃。
 			bestEffortRedis("ack", func(ctx context.Context) error {
 				b.ackTask(ctx, c.member)
+				return nil
+			})
+			return
+		}
+		// #433：at-most-once 终态（成功/死信已写）后清理 trace hash 字段；
+		// at-least-once 在 ackTask / deadLetterAck 收口里清理。
+		if b.traceExternalized() {
+			bestEffortRedis("hdel_trace", func(ctx context.Context) error {
+				b.hdelTrace(ctx, c.member)
 				return nil
 			})
 		}
@@ -918,11 +966,56 @@ func (b *RedisBackend) canonicalMember(t *timertask.Task) (string, error) {
 	}
 	c.CreateTime = c.EndTime
 	c.RetryCount = 0
+	// #433：trace 是注入的非业务字段，不参与 member 去重身份——否则同一
+	// Task 从带/不带 trace 的 ctx 重发产出不同 member ⇒ ZSet 多条 ⇒ 双跑。
+	// trace 改存独立 hash（traceKey，见 restoreTrace/Send）。
+	if b.traceExternalized() {
+		c.TraceID = ""
+	}
 	data, err := json.Marshal(&c)
 	if err != nil {
 		return "", pkgerrors.Wrapf(err, "timertask: marshal task")
 	}
 	return string(data), nil
+}
+
+// traceExternalized 报告后端是否启用 trace 透传面：启用时 trace 不参与
+// member 去重身份，改由独立 trace hash 持久化（#433）；未启用时维持历史
+// 行为（member 原样序列化 Task，缺省零行为/零额外 Redis 调用）。
+func (b *RedisBackend) traceExternalized() bool {
+	return b.traceExtractor != nil || b.traceBridge != nil
+}
+
+// traceKey 返回 trace 透传 hash 的 key。
+func (b *RedisBackend) traceKey() string {
+	return fmt.Sprintf(traceKeyPattern, b.buzType)
+}
+
+// restoreTrace 从独立 trace hash 恢复任务的 TraceID（#433）：field = member。
+// 只在启用 trace 透传面时执行；hash 无记录（Nil）静默跳过，读失败记日志
+// 不阻断消费（trace 是观测面，丢了不该阻断任务执行）。
+func (b *RedisBackend) restoreTrace(ctx context.Context, task *timertask.Task, member string) {
+	if !b.traceExternalized() || task.TraceID != "" {
+		return
+	}
+	trace, err := b.client.HGet(ctx, b.traceKey(), member).Result()
+	if err != nil {
+		if !errors.Is(err, goredis.Nil) {
+			log.Error("get task trace failed", "taskID", task.ID, logx.ErrKey, err)
+		}
+		return
+	}
+	task.TraceID = trace
+}
+
+// hdelTrace 清理 trace hash 字段（任务终态/撤销收口，避免孤儿字段堆积）。
+func (b *RedisBackend) hdelTrace(ctx context.Context, member string) {
+	if !b.traceExternalized() {
+		return
+	}
+	if err := b.client.HDel(ctx, b.traceKey(), member).Err(); err != nil {
+		log.Error("hdel trace failed", logx.ErrKey, err)
+	}
 }
 
 // PendingCount 返回队列中待处理任务数（所有分片的 ZSet 大小之和）。
