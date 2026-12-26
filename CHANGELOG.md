@@ -1,3 +1,9 @@
+## [redis/v0.5.4] — 2026-12-26
+
+- 修复 timertask/redis 负 EndTime 任务被接受却永不消费（#432）与 WithTraceExtractor 破坏同拍重发同 member（#433）；对应根仓关闭单 #440
+
+关联问题单：timertask#440。
+
 ## [v0.6.7] — 2026-12-26
 
 - 修复 cron 优雅停机误取消在飞 Executor ctx、停机后 Upsert(Enabled=false) 口径不一致、Remove 未撤销已排定接管重试；redis 后端构造期拒绝负 EndTime 并将扫描下限改为 -inf；trace 透传改存独立 hash（#431 #432 #433 #434 #435）
