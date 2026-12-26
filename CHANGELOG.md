@@ -1,3 +1,9 @@
+## [v0.6.7] — 2026-12-26
+
+- 修复 cron 优雅停机误取消在飞 Executor ctx、停机后 Upsert(Enabled=false) 口径不一致、Remove 未撤销已排定接管重试；redis 后端构造期拒绝负 EndTime 并将扫描下限改为 -inf；trace 透传改存独立 hash（#431 #432 #433 #434 #435）
+
+关联问题单：timertask#431、timertask#432、timertask#433、timertask#434、timertask#435。
+
 ## [redis/v0.5.3] — 2026-12-24
 
 - - fix(redis): canonicalMember 保留负 MaxRetry 三态——显式不重试（MaxRetry=-1）此前被先 NormalizeRetry 再补缺省烤成后端默认，member 字节上 max_retry=3，worker 与租约回扫按字节判预算 ⇒ 失败任务实际重试多次，违反接口三态契约且与 local 后端语义分叉（#425）；随附 wire 兼容 golden 测试（旧字节解码 + 零值键集合门禁 + 三态钉 + 字节稳定 + 往返闭环）
