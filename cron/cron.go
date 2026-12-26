@@ -243,7 +243,6 @@ func New(exec Executor, opts ...CronOption) *Scheduler {
 	})
 	s.stopOnce = sync.OnceFunc(func() {
 		close(s.stopCh)
-		s.engineCancel()
 		s.mu.Lock()
 		s.stopped = true
 		s.mu.Unlock()
@@ -322,15 +321,15 @@ func (s *Scheduler) Upsert(ctx context.Context, p Plan) error {
 	if p.ID == "" {
 		return errors.New("cron: upsert: empty plan ID")
 	}
-	if !p.Enabled {
-		s.Remove(ctx, p.ID)
-		return nil
-	}
 	s.mu.Lock()
 	stopped := s.stopped
 	s.mu.Unlock()
 	if stopped {
 		return ErrSchedulerStopped
+	}
+	if !p.Enabled {
+		s.Remove(ctx, p.ID)
+		return nil
 	}
 	s.startEngineOnce()
 	return s.install(ctx, p)
@@ -389,7 +388,10 @@ func (s *Scheduler) StartReconcile(ctx context.Context, interval time.Duration, 
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			// 对齐 local.Start 语义：Start 的 ctx 取消才取消在飞任务 ctx；
+			// Close 走 inner.Stop（不取消任务 ctx，见 Close godoc / #431）。
 			s.stopOnce()
+			s.engineCancel()
 			return ctx.Err()
 		case <-s.stopCh:
 			timer.Stop()
@@ -405,6 +407,9 @@ func (s *Scheduler) StartReconcile(ctx context.Context, interval time.Duration, 
 // 可重复调用；未启动过触发引擎时立即返回。
 func (s *Scheduler) Close(ctx context.Context) error {
 	s.stopOnce()
+	// #431：不取消触发引擎的 ctx（= 在飞 Executor 的任务 ctx）——对齐
+	// local.Stop「正在执行的任务不被打断」；inner.Stop 关停调度循环并等待
+	// 在飞任务自然收尾，ctx 超时返回 ctx.Err() 时任务继续跑完。
 	if err := s.inner.Stop(ctx); err != nil {
 		return err
 	}
@@ -415,6 +420,8 @@ func (s *Scheduler) Close(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
+	// 引擎已收尾（无在飞任务）后释放 engineCtx。
+	s.engineCancel()
 	return nil
 }
 
@@ -622,12 +629,26 @@ const takeoverRetryGuard = 2 * time.Second
 // time.NewTimer 绕过时钟注入，FakeClock 测试下接管重试走真实时间硬等
 // ttl+guard，不可确定性驱动。
 func (s *Scheduler) scheduleTakeoverRetry(ctx context.Context, planID string, at time.Time, ttl time.Duration) {
+	// #435：记录排定时刻的注册指纹，重试触发前复核——Remove（摘除登记）
+	// 或换装（指纹变化）后不再执行已排定的重试（Remove godoc：未开始的触发丢弃）。
+	fp, ok := s.inner.InstalledFingerprint(planID)
+	if !ok {
+		return
+	}
 	gosafe.Go(func() {
 		timer := s.cfg.clock.NewTimer(ttl + takeoverRetryGuard)
 		defer timer.Stop()
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
+			return
+		case <-s.stopCh:
+			return
+		}
+		cur, ok := s.inner.InstalledFingerprint(planID)
+		if !ok || cur != fp {
+			s.log.Debug("takeover retry abandoned: plan removed or changed",
+				"plan", planID)
 			return
 		}
 		trigger := at.UTC().Format(time.RFC3339)

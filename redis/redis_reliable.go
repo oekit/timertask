@@ -203,6 +203,7 @@ func (b *RedisBackend) deadLetterAck(ctx context.Context, op, deadMember, leaseM
 		return err
 	}
 	b.hdelRetryCount(ctx, leaseMember)
+	b.hdelTrace(ctx, leaseMember)
 	return nil
 }
 
@@ -239,6 +240,7 @@ func (b *RedisBackend) ackTask(ctx context.Context, member string) {
 		log.Error("ack ZRem failed", "member", member, logx.ErrKey, err)
 	}
 	b.hdelRetryCount(ctx, member)
+	b.hdelTrace(ctx, member)
 }
 
 // claimTaskWithLease 将到期任务原子移入 processing 租约集。
@@ -334,8 +336,9 @@ func (b *RedisBackend) renewLoop(ctx context.Context, member string, stop <-chan
 func (b *RedisBackend) reapExpiredLeases(ctx context.Context) {
 	now := b.now().Unix() // #152：过期判定走注入时钟
 	pkey := b.processingKey()
+	// #432：下限 -inf——负 score 的租约同样按「已到期」参与回扫，不落扫描区间外。
 	members, err := b.client.ZRangeByScore(ctx, pkey, &goredis.ZRangeBy{
-		Min:    "0",
+		Min:    "-inf",
 		Max:    fmt.Sprintf("%d", now),
 		Offset: 0,
 		Count:  defaultBatch,
@@ -357,6 +360,9 @@ func (b *RedisBackend) reapExpiredLeases(ctx context.Context) {
 			}
 			continue
 		}
+		// #433：trace 走独立 hash——回扫解码后按 member 恢复（死信条目保真；
+		// 回投 member 由 canonicalMember 产出，trace 仍不进 member 身份）。
+		b.restoreTrace(ctx, task, member)
 		// 负数 MaxRetry 表示「不重试」，与 worker 侧 processTask 的归一口径
 		// 一致（否则同一份任务在两条路径上的重试语义会分叉）。归一单源
 		// （#169）：根包导出的 timertask.NormalizeRetry。
