@@ -261,6 +261,7 @@ func (s *Scheduler) Unschedule(spec string) bool {
 // `if err := sched.Start(ctx); err != nil { log.Fatal }` 写的调用方会把
 // 正常停机当失败处理。仅 ctx 取消时返回 ctx.Err()。
 func (s *Scheduler) Start(ctx context.Context) error {
+	ctx = contextx.OrBackground(ctx)
 	s.mu.Lock()
 	if s.started {
 		s.mu.Unlock()
@@ -301,6 +302,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 //
 // 可重复调用。
 func (s *Scheduler) Stop(ctx context.Context) error {
+	ctx = contextx.OrBackground(ctx)
 	s.shutdown()
 
 	s.mu.Lock()

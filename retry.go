@@ -3,6 +3,8 @@ package timertask
 import (
 	"context"
 	"time"
+
+	"github.com/oekit/pkg/contextx"
 )
 
 // RetryOutcome 表达 RunWithRetry 的三种退出形态（#169 重试主循环单源）。
@@ -63,6 +65,7 @@ type RetryHooks struct {
 // 返回退出形态与最后一次错误。task 会被改写（RetryCount 推进、MaxRetry 经
 // NormalizeRetry 归一）——与两后端此前的行为一致，调用方传引擎内副本。
 func RunWithRetry(ctx context.Context, task *Task, handler Handler, retryDelay time.Duration, stop <-chan struct{}, hooks RetryHooks) (RetryOutcome, error) {
+	ctx = contextx.OrBackground(ctx)
 	NormalizeRetry(task)
 	base := task.RetryCount // #189：入参累计值（跨 claim 周期的已重试次数）
 	fireInterrupted := func() {
