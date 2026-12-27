@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/oekit/pkg/contextx"
 	pkgerrors "github.com/oekit/pkg/errors"
 
 	"github.com/oekit/timertask"
@@ -272,6 +273,7 @@ func New(exec Executor, opts ...CronOption) *Scheduler {
 // 触发）——并发调用无数据竞争，但收敛次序不保证。停机后返回
 // ErrSchedulerStopped（实例一次性，#124）。
 func (s *Scheduler) Reconcile(ctx context.Context, plans []Plan) error {
+	ctx = contextx.OrBackground(ctx)
 	ids := make([]string, len(plans))
 	for i := range plans {
 		ids[i] = plans[i].ID
@@ -318,6 +320,7 @@ func (s *Scheduler) Reconcile(ctx context.Context, plans []Plan) error {
 // 期望集收敛相对——单条管理面，供管理 API/事件驱动改单条）。停机后返回
 // ErrSchedulerStopped。
 func (s *Scheduler) Upsert(ctx context.Context, p Plan) error {
+	ctx = contextx.OrBackground(ctx)
 	if p.ID == "" {
 		return errors.New("cron: upsert: empty plan ID")
 	}
@@ -356,6 +359,7 @@ func (s *Scheduler) Remove(_ context.Context, id string) bool {
 // 周期等待走注入时钟（clock.NewTimer 可停 timer，#174）——FakeClock 测试下
 // 对账节奏确定性可控，不真睡。自带循环的调用方直接周期调 Reconcile 即可。
 func (s *Scheduler) StartReconcile(ctx context.Context, interval time.Duration, listFn func() ([]Plan, error)) error {
+	ctx = contextx.OrBackground(ctx)
 	if interval <= 0 {
 		return errors.New("cron: StartReconcile: interval must be > 0")
 	}
@@ -406,6 +410,7 @@ func (s *Scheduler) StartReconcile(ctx context.Context, interval time.Duration, 
 // ctx 截止，local.Stop 同语义）。ctx 超时返回 ctx.Err()，任务继续跑完。
 // 可重复调用；未启动过触发引擎时立即返回。
 func (s *Scheduler) Close(ctx context.Context) error {
+	ctx = contextx.OrBackground(ctx)
 	s.stopOnce()
 	// #431：不取消触发引擎的 ctx（= 在飞 Executor 的任务 ctx）——对齐
 	// local.Stop「正在执行的任务不被打断」；inner.Stop 关停调度循环并等待

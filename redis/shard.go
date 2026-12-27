@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/oekit/logx"
+	"github.com/oekit/pkg/contextx"
 	"github.com/oekit/timertask"
 	goredis "github.com/redis/go-redis/v9"
 )
@@ -96,6 +97,7 @@ func generateClientID() string {
 
 // StartHeartbeat 启动心跳注册。
 func (s *ShardManager) StartHeartbeat(ctx context.Context) {
+	ctx = contextx.OrBackground(ctx)
 	ticker := time.NewTicker(s.heartbeatInterval)
 	defer ticker.Stop()
 
@@ -157,6 +159,7 @@ func (s *ShardManager) heartbeat(ctx context.Context) {
 
 // StartAssign 启动分片分配。
 func (s *ShardManager) StartAssign(ctx context.Context) {
+	ctx = contextx.OrBackground(ctx)
 	// 首次分配前先完成一次心跳：打开心跳门控（心跳失败则保持不分配，
 	// 见 assignShards 的门控说明）
 	s.heartbeat(ctx)

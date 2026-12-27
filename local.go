@@ -6,6 +6,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/oekit/pkg/contextx"
+
 	"github.com/oekit/timertask/internal/gosafe"
 )
 
@@ -130,6 +132,7 @@ func NewLocalBackend(handler Handler, opts ...TimerTaskOption) *LocalBackend {
 //     任务不入堆——继续入堆会让 PendingCount 持续增长而永无消费，运维会误判
 //     为队列积压；停机窗口的「提交成功」是更隐蔽的永久丢失。
 func (b *LocalBackend) Send(ctx context.Context, task *Task) error {
+	ctx = contextx.OrBackground(ctx)
 	if task.ID == "" {
 		return ErrEmptyTaskID
 	}
@@ -187,6 +190,7 @@ func (b *LocalBackend) Send(ctx context.Context, task *Task) error {
 // started 错误），不会像旧实现那样拉起一组因 stopChan 已关闭而立刻退出的
 // 哑火 goroutine。需要重启任务消费请重建实例。
 func (b *LocalBackend) Start(ctx context.Context) error {
+	ctx = contextx.OrBackground(ctx)
 	// #124 状态机：入口先做状态检查并登记 started（三态检查单源
 	// timertask.StartState.BeginStartLocked，#262；与 Send/PendingCount 共用
 	// b.mu）。检查必须在拉起 goroutine 之前，否则二次调用同样会拉起一组

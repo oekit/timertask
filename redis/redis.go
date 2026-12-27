@@ -12,6 +12,7 @@ import (
 
 	"github.com/oekit/concurrency/async"
 	"github.com/oekit/logx"
+	"github.com/oekit/pkg/contextx"
 	pkgerrors "github.com/oekit/pkg/errors"
 	"github.com/oekit/timertask"
 	goredis "github.com/redis/go-redis/v9"
@@ -221,6 +222,7 @@ func NewRedisBackend(buzType string, client goredis.UniversalClient, handler tim
 // 参与 member 去重身份（member 不含 trace_id，trace 存独立 trace hash）——
 // 同一 Task 换 trace 重发仍是同 member（ZSet 单条，不双跑）。
 func (b *RedisBackend) Send(ctx context.Context, task *timertask.Task) error {
+	ctx = contextx.OrBackground(ctx)
 	if task.ID == "" {
 		return timertask.ErrEmptyTaskID
 	}
@@ -286,6 +288,7 @@ func (b *RedisBackend) Send(ctx context.Context, task *timertask.Task) error {
 //   - 历史格式 member（旧版全量 JSON、CreateTime≠EndTime）解析不受影响，
 //     一样按 ID 匹配可撤销。
 func (b *RedisBackend) Remove(ctx context.Context, taskID string, endTS int64) (int64, error) {
+	ctx = contextx.OrBackground(ctx)
 	if taskID == "" {
 		return 0, timertask.ErrEmptyTaskID
 	}
@@ -326,6 +329,7 @@ func (b *RedisBackend) Remove(ctx context.Context, taskID string, endTS int64) (
 // already started 错误），不会像旧实现那样拉起一组因 stopChan 已关闭而
 // 立刻退出的哑火 goroutine。需要重启任务消费请重建实例。
 func (b *RedisBackend) Start(ctx context.Context) error {
+	ctx = contextx.OrBackground(ctx)
 	// #124 状态机：入口先做状态检查并登记 started（三态检查单源
 	// timertask.StartState.BeginStartLocked，#262）。检查必须在拉起 goroutine
 	// 之前，否则二次调用同样会拉起一组必然哑火的消费者。
@@ -1035,6 +1039,7 @@ func (b *RedisBackend) hdelTrace(ctx context.Context, member string) {
 
 // PendingCount 返回队列中待处理任务数（所有分片的 ZSet 大小之和）。
 func (b *RedisBackend) PendingCount(ctx context.Context) (int64, error) {
+	ctx = contextx.OrBackground(ctx)
 	var total int64
 	for i := range b.buckets {
 		count, err := b.client.ZCard(ctx, b.shardKey(i)).Result()
