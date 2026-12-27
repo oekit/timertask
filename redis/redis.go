@@ -483,16 +483,31 @@ func (b *RedisBackend) requeuePendingOnShutdown() {
 // at-most-once 只有回投单命令，无半失败窗口。
 func (b *RedisBackend) requeueClaim(ctx context.Context, c *claim) bool {
 	task := c.task
-	// 回投 member 单源 canonicalMember（#279）：c.task 指针在中断路径可能已被
-	// 改写（retry-count hash 基线回写 redis.go:642-644、RunWithRetry 重试推进
-	// retry.go:99），裸 json.Marshal 会产出与 Send 分叉的字节串——at-most-once
-	// 下 ZAdd 变新增条目而非 score 更新，同拍幂等重发即双 member 双跑
-	// （#76/#188 不变量在第三写入面失效）。canonicalMember 对已 canonical
-	// 的 task 幂等，无行为变化。
-	data, err := b.canonicalMember(task)
-	if err != nil {
-		log.Error("requeue marshal failed", "taskID", task.ID, logx.ErrKey, err)
-		return false
+	// 回投 member 直接复用 claim 携带的原始字节（#444）：c.member 就是 Send
+	// （或上一轮回投）写进 ZSet 的 canonical member——「回投 member = Send
+	// member」由构造保证，而非对已被改写的 c.task 再做逆变换。
+	//
+	// #279 曾用 canonicalMember(c.task) 单源化回投（防 RetryCount/CreateTime
+	// 改写），但漏了同一窗口里 RunWithRetry 入口 NormalizeRetry 对负 MaxRetry
+	// 的改写（-1 只执行一次 ⇒ 0）：归一出来的 0 与「未设置」的 0 无法区分，
+	// canonicalMember 把它补成后端默认（3）——重启后只执行一次失效，且回投
+	// member 与 Send member 分叉 ⇒ 同拍幂等重发双 member 双跑（#425 指出的
+	// 三态塌两态在回投写入面复发）。
+	//
+	// c.member 为空（调用方只填了 task 的旧构造形态）时回退 canonicalMember，
+	// 保持历史行为。
+	data := c.member
+	if data == "" {
+		var err error
+		data, err = b.canonicalMember(task)
+		if err != nil {
+			log.Error("requeue marshal failed", "taskID", task.ID, logx.ErrKey, err)
+			return false
+		}
+	}
+	leaseMember := c.member
+	if leaseMember == "" {
+		leaseMember = data
 	}
 	key := b.taskKey(task.ID)
 	if b.delivery != timertask.DeliveryAtLeastOnce {
@@ -506,7 +521,7 @@ func (b *RedisBackend) requeueClaim(ctx context.Context, c *claim) bool {
 		return true
 	}
 	if err := requeueLeaseScript.Run(ctx, b.client, []string{key, b.processingKey()},
-		task.EndTime, data, c.member).Err(); err != nil {
+		task.EndTime, data, leaseMember).Err(); err != nil {
 		log.Error("requeue failed", "taskID", task.ID, logx.ErrKey, err)
 		return false
 	}
