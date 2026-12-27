@@ -1,3 +1,9 @@
+## [redis/v0.5.5] — 2026-12-27
+
+- redis: 停机回投直接复用 claim 原始 member，保留 MaxRetry=-1 显式不重试三态（#444）
+
+关联问题单：timertask#444。
+
 ## [redis/v0.5.4] — 2026-12-26
 
 - 修复 timertask/redis 负 EndTime 任务被接受却永不消费（#432）与 WithTraceExtractor 破坏同拍重发同 member（#433）；对应根仓关闭单 #440
