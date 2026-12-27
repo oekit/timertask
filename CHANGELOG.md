@@ -1,3 +1,15 @@
+## [redis/v0.5.6] — 2026-12-28
+
+- fix: 全包公开 ctx 入口对 nil ctx 兜底归一 Background（#450）
+
+关联问题单：timertask#450。
+
+## [v0.6.8] — 2026-12-28
+
+- fix: 全包公开 ctx 入口对 nil ctx 兜底归一 Background（#450）
+
+关联问题单：timertask#450。
+
 ## [redis/v0.5.5] — 2026-12-27
 
 - redis: 停机回投直接复用 claim 原始 member，保留 MaxRetry=-1 显式不重试三态（#444）
