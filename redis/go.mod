@@ -7,7 +7,7 @@ require (
 	github.com/oekit/concurrency v0.55.7
 	github.com/oekit/logx v0.20.1
 	github.com/oekit/pkg v0.94.1
-	github.com/oekit/timertask v0.6.9
+	github.com/oekit/timertask v0.6.10
 	github.com/redis/go-redis/v9 v9.24.1
 )
 
