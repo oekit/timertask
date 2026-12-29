@@ -143,6 +143,13 @@ type RedisBackend struct {
 	// drainWorkers 后 join reapWG 再调 requeueLeasesOnShutdown，避免 Start
 	// 与 reapLoop 的退出分支并发各跑一遍回扫（旧实现双入口无 join）。
 	reapWG sync.WaitGroup
+	// ownedMu/ownedLeases 记录本实例 claim 成功、尚未终态（Ack/死信）或回投的
+	// at-least-once 在途租约（#456）：member → 最近一次写入 processing 的租约
+	// deadline（Unix 秒）。停机 requeueLeasesOnShutdown 据此主动回投「本实例
+	// 持有的 in-flight 租约」——旧实现复用按 now 上限的 reapExpiredLeases，
+	// 未来 deadline 的租约永远选不中，停机加速回投对 in-flight 是 no-op。
+	ownedMu     sync.Mutex
+	ownedLeases map[string]int64
 	// st 是 Start 的状态机（#124），语义与 LocalBackend 一致，检查面单源
 	// timertask.StartState（#262），由 mu 保护：stopChan 关闭后不重建，不做
 	// 状态机的话二次 Start 会拉起一组立刻哑火的消费者（本实例消费吞吐静默
@@ -413,9 +420,10 @@ func (b *RedisBackend) Start(ctx context.Context) error {
 		log.Warn("worker drain grace exceeded on shutdown, proceeding with requeue", "grace", timertask.DefaultShutdownDrainGrace)
 	}
 	b.requeuePendingOnShutdown()
-	// at-least-once：停机租约回扫唯一入口（#深挖）——先 join reapLoop
-	// （有界宽限，避免回扫循环仍在跑 tick 时与本次回扫并发/泄漏），再由
-	// Start 同步补一轮租约回扫；reapLoop 的退出分支不再重复调用。
+	// at-least-once：停机租约处置唯一入口（#深挖/#456）——先 join reapLoop
+	// （有界宽限，避免回扫循环仍在跑 tick 时与本次处理并发/泄漏），再由
+	// Start 同步做一轮「本实例在途租约主动回投 + 到期租约回扫」；reapLoop
+	// 的退出分支不再重复调用。
 	if b.delivery == timertask.DeliveryAtLeastOnce {
 		if !timertask.DrainWorkers(&b.reapWG, timertask.DefaultShutdownDrainGrace) {
 			log.Warn("reap loop join grace exceeded on shutdown, proceeding with lease rescan",
@@ -529,6 +537,8 @@ func (b *RedisBackend) requeueClaim(ctx context.Context, c *claim) bool {
 		log.Error("requeue failed", "taskID", task.ID, logx.ErrKey, err)
 		return false
 	}
+	// #456：租约已摘回分片，本地持有记录同步移除（停机主动回投不再重复处理）。
+	b.untrackLease(leaseMember)
 	return true
 }
 
@@ -627,6 +637,12 @@ func (b *RedisBackend) consumeRemoteOnce(ctx context.Context) {
 				}
 				// #433：trace 走独立 hash——claim 解码后按 member 恢复进 task。
 				b.restoreTrace(ctx, task, data)
+				// #456：记录本实例持有的在途租约（member → deadline），停机
+				// requeueLeasesOnShutdown 据此主动回投、不再等 visibilityTimeout
+				// 到期。毒丸分支已在上面分流（不进持有记录，由死信/到期兜底）。
+				if b.delivery == timertask.DeliveryAtLeastOnce {
+					b.trackLease(data, b.leaseDeadline(now))
+				}
 				// 推入本地队列
 				select {
 				case b.localQueue <- &claim{task: task, member: data}:
@@ -691,8 +707,9 @@ func (b *RedisBackend) interrupted(ctx context.Context) bool {
 // 保证「要么执行成功、要么回到可追踪的位置」，不静默丢弃、不进假死信。
 //
 //   - at-most-once：claim 时已从 ZSet 原子删除，本地是它唯一去处——回灌 Redis；
-//   - at-least-once：租约留在 processing（不 Ack），由回扫按到期时间重投
-//     （ack_interrupt_test 钉住的闭环：中断 ⇒ 租约保留 ⇒ 回扫捡回）。
+//   - at-least-once：租约留在 processing（不 Ack），由回扫按到期时间重投；
+//     优雅停机时 requeueLeasesOnShutdown 会把本实例持有的在途租约主动回投
+//     回分片（#456 加速接管，不必等满 visibilityTimeout）。
 func (b *RedisBackend) handleInterruptedClaim(c *claim) {
 	if b.delivery == timertask.DeliveryAtLeastOnce {
 		return
