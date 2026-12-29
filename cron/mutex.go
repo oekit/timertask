@@ -101,10 +101,11 @@ type localLease struct {
 	expires time.Time
 }
 
-// NewLocalMutex 创建进程内互斥。clock 为租约到期判定的时钟，nil 取
-// local.SystemClock{}（测试注入 FakeClock 可确定性推进 TTL）。
+// NewLocalMutex 创建进程内互斥。clock 为租约到期判定的时钟，nil（含
+// typed-nil，如 (*FakeClock)(nil)）取 local.SystemClock{}（测试注入 FakeClock
+// 可确定性推进 TTL）。
 func NewLocalMutex(clock local.Clock) *LocalMutex {
-	if clock == nil {
+	if isNilClock(clock) {
 		clock = local.SystemClock{}
 	}
 	return &LocalMutex{clock: clock, leases: make(map[string]localLease)}

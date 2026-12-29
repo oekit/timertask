@@ -104,8 +104,8 @@ func WithLedger(l Ledger) CronOption { return func(o *cronOptions) { o.ledger = 
 // WithInstance 设置实例标识（台账归因/排障），缺省取主机名。
 func WithInstance(id string) CronOption { return func(o *cronOptions) { o.instance = id } }
 
-// WithClock 注入时钟（触发点计算/租约到期/台账时刻同源），nil 取
-// local.SystemClock{}；测试注入 local.FakeClock 确定性驱动（与
+// WithClock 注入时钟（触发点计算/租约到期/台账时刻同源），nil（含 typed-nil，
+// 如 (*local.FakeClock)(nil)）取 local.SystemClock{}；测试注入 local.FakeClock 确定性驱动（与
 // local.Scheduler 的 Clock 注入同一形态，同一假时钟两层共用）。
 func WithClock(clock local.Clock) CronOption { return func(o *cronOptions) { o.clock = clock } }
 
@@ -195,7 +195,7 @@ func New(exec Executor, opts ...CronOption) *Scheduler {
 	for _, opt := range opts {
 		opt(&cfg)
 	}
-	if cfg.clock == nil {
+	if isNilClock(cfg.clock) {
 		cfg.clock = local.SystemClock{}
 	}
 	if cfg.logger == nil {
