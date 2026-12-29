@@ -83,6 +83,28 @@ var requeueLeaseScript = goredis.NewScript(`
 	return 1
 `)
 
+// shutdownRequeueLeaseScript 是停机主动回投本实例在途租约的原子脚本（#456）：
+// ZSCORE 复核租约仍由本实例持有（score ≤ ARGV[4] = 本实例最后写入的
+// deadline）才「先回投分片、再摘租约」（与 requeueLeaseScript 同一防丢纪律）；
+// score 缺失（已被回扫/Ack 摘除）或更大（已被其他实例重新 claim/续租）时
+// 返回 0 不做任何事，不误摘他人活跃租约。
+//
+// 不推进 retry_count：停机打断不是真失败，也不消耗 #444 的 MaxRetry 三态
+// 预算（member 字节原样回投，负 MaxRetry 仍逐字节保留）。
+//
+// KEYS[1]=shard zset, KEYS[2]=processing
+// ARGV[1]=requeue score (EndTime), ARGV[2]=member（canonical，与 Send 字节一致）,
+// ARGV[3]=processing lease member, ARGV[4]=expected lease deadline (unix sec)
+var shutdownRequeueLeaseScript = goredis.NewScript(`
+	local score = redis.call('zscore', KEYS[2], ARGV[3])
+	if not score or tonumber(score) > tonumber(ARGV[4]) then
+		return 0
+	end
+	redis.call('zadd', KEYS[1], tonumber(ARGV[1]), ARGV[2])
+	redis.call('zrem', KEYS[2], ARGV[3])
+	return 1
+`)
+
 // reapLeaseScript 是租约到期回扫的单条原子脚本（#深挖）：把「ZSCORE 过期
 // 复核（原子认领）+ retry_count HINCRBY + 回投/死信 + 摘租约」合并在同一
 // 个 hash-tag（`{timertask.<buzType>}` 同 slot）Lua 脚本内。
@@ -191,6 +213,10 @@ var deadLetterAckScript = goredis.NewScript(`
 // error：调用方**不得再摘租约**（保留租约等下轮回扫重试），这是 #197 的
 // 核心契约。
 func (b *RedisBackend) deadLetterAck(ctx context.Context, op, deadMember, leaseMember string) error {
+	// #456：终态（死信）处置已选定——先移出本地持有记录，停机主动回投不把
+	// 已耗尽的任务重新放回分片；若死信写失败租约仍保留，由到期回扫重试死信
+	// （#197 契约不变）。
+	b.untrackLease(leaseMember)
 	deadKey := fmt.Sprintf(deadLetterKey, b.buzType)
 	// 限时 best-effort 防黑洞（同 deadLetterWrite 纪律）：超窗放弃并把
 	// error 交回调用方——租约保留、下轮回扫重试，绝不「吞错后照常摘」。
@@ -236,6 +262,9 @@ func (b *RedisBackend) hdelRetryCount(ctx context.Context, member string) {
 // 死信）共用本收口，避免孤儿计数残留。毒丸 member 解析不出任务时跳过
 // HDel——无 ID 可清，hash 字段本来也没建过。
 func (b *RedisBackend) ackTask(ctx context.Context, member string) {
+	// #456：终态 Ack——先移出本地持有记录（任务已完成，停机主动回投不得把
+	// 已成功任务重新放回分片制造重复执行）。
+	b.untrackLease(member)
 	if err := b.client.ZRem(ctx, b.processingKey(), member).Err(); err != nil {
 		log.Error("ack ZRem failed", "member", member, logx.ErrKey, err)
 	}
@@ -309,15 +338,28 @@ func (b *RedisBackend) renewLoop(ctx context.Context, member string, stop <-chan
 			if !inFlight.CompareAndSwap(false, true) {
 				continue
 			}
+			deadline := b.leaseDeadline(b.now().Unix()) // #152：续租 deadline 走注入时钟
 			if err := bestEffortRedisTimeout("lease_renew", renewTimeout, func(callCtx context.Context) error {
 				defer inFlight.Store(false)
-				return b.client.ZAddArgs(callCtx, b.processingKey(), goredis.ZAddArgs{
+				n, err := b.client.ZAddArgs(callCtx, b.processingKey(), goredis.ZAddArgs{
 					XX: true,
 					Members: []goredis.Z{{
-						Score:  float64(b.leaseDeadline(b.now().Unix())), // #152
+						Score:  float64(deadline),
 						Member: member,
 					}},
-				}).Err()
+				}).Result()
+				if err != nil {
+					return err
+				}
+				if n > 0 {
+					// #456：续租已写入新 deadline，同步本地持有记录（停机
+					// 归属复核以最后一次写入的 score 为准）。
+					b.refreshLeaseDeadline(member, deadline)
+				} else {
+					// XX 未命中：租约已被 Ack / 回扫摘除，本地记录同步清理。
+					b.untrackLease(member)
+				}
+				return nil
 			}); err != nil {
 				// 续租失败只记日志：下个周期重试；连续失败到租约真正过期时，
 				// 由回扫兜底重投（at-least-once 语义退化为旧行为，不会丢）。
@@ -357,6 +399,8 @@ func (b *RedisBackend) reapExpiredLeases(ctx context.Context) {
 			if err := b.reapPoisonLease(ctx, member, now); err != nil {
 				log.Error("dead letter poison ack failed, lease kept for retry",
 					"member", member, logx.ErrKey, err)
+			} else {
+				b.untrackLease(member)
 			}
 			continue
 		}
@@ -415,9 +459,12 @@ func (b *RedisBackend) reapExpiredLeases(ctx context.Context) {
 				oldCount = count
 				continue
 			case 1:
+				// #456：回扫已接手（回投分片并摘租约），本地持有记录同步移除。
+				b.untrackLease(member)
 				task.RetryCount = int(count)
 				log.Warn("lease expired, task requeued", "taskID", task.ID, "retryCount", task.RetryCount)
 			case 2:
+				b.untrackLease(member)
 				task.RetryCount = int(count)
 				// 判定「重试次数耗尽」**不能**再加 `task.MaxRetry > 0` 的守卫：
 				// MaxRetry<=0 时该守卫会让本分支永远不可达 ⇒ 租约到期后任务被
@@ -469,20 +516,113 @@ func (b *RedisBackend) reapPoisonLease(ctx context.Context, member string, now i
 	}, member, now, now, deadLetterMaxLen).Err()
 }
 
-// requeueLeasesOnShutdown 停机时把本地 processing 中属于本进程可能未完成的
-// 租约任务提前摘掉并回投（best-effort）。任一实例的回扫也能捡到，这里是加速。
+// trackLease 记录本实例 claim 成功的在途租约（#456）：member → 最近一次
+// 写入 processing 的 lease deadline。ownedLeases 走惰性初始化（结构体字面量
+// 构造的测试路径零值可用）。
+func (b *RedisBackend) trackLease(member string, deadline int64) {
+	b.ownedMu.Lock()
+	defer b.ownedMu.Unlock()
+	if b.ownedLeases == nil {
+		b.ownedLeases = make(map[string]int64)
+	}
+	b.ownedLeases[member] = deadline
+}
+
+// untrackLease 把 member 移出本地持有记录（终态/回投/回扫接手/续租未命中）。
+func (b *RedisBackend) untrackLease(member string) {
+	b.ownedMu.Lock()
+	delete(b.ownedLeases, member)
+	b.ownedMu.Unlock()
+}
+
+// refreshLeaseDeadline 在续租成功后同步本实例最后写入的 deadline（#456：
+// 停机归属复核的期望值）；只对已记录的 member 生效。
+func (b *RedisBackend) refreshLeaseDeadline(member string, deadline int64) {
+	b.ownedMu.Lock()
+	if cur, ok := b.ownedLeases[member]; ok && deadline > cur {
+		b.ownedLeases[member] = deadline
+	}
+	b.ownedMu.Unlock()
+}
+
+// snapshotOwnedLeases 复制一份本地持有记录（调用侧遍历不与并发 claim/ack
+// 争用锁）。
+func (b *RedisBackend) snapshotOwnedLeases() map[string]int64 {
+	b.ownedMu.Lock()
+	defer b.ownedMu.Unlock()
+	if len(b.ownedLeases) == 0 {
+		return nil
+	}
+	out := make(map[string]int64, len(b.ownedLeases))
+	for member, deadline := range b.ownedLeases {
+		out[member] = deadline
+	}
+	return out
+}
+
+// requeueLeasesOnShutdown 停机时把本实例持有的在途租约任务提前回投回分片
+// ZSet（best-effort，加速接管）：
 //
-// 整轮回扫限时 requeueShutdownWindow（#121）：reapExpiredLeases 内部是
-// ZRangeByScore + 逐 member 串行 pipeline，黑洞（网络分区）下 N 个租约原本
-// 会串行阻塞到 N×ReadTimeout，把 Start 退出路径挂死。限时是真实墙钟约束
-// （go-redis 默认丢弃调用方 ctx deadline，裸 WithTimeout 是虚构的），套
+//  1. 先主动回投本进程 claim 成功、尚未终态且未到期的租约（requeueOwnedLeases，
+//     #456）——旧实现直接复用 reapExpiredLeases（ZRangeByScore Max=now），
+//     停机瞬间 in-flight 租约的 deadline = claim + visibilityTimeout（默认
+//     60s）必然晚于 now，永远选不中，「加速回投」对 in-flight 是 no-op，任务
+//     要等满 visibilityTimeout 才被任意实例的 reapLoop 捡回；
+//  2. 再跑一轮既有到期回扫（reapExpiredLeases）：覆盖本实例已到期租约（按
+//     到期语义推进 retry_count/死信，#444/#189 口径不变）以及其它/崩溃
+//     实例遗留的到期租约。
+//
+// 整轮处置限时 requeueShutdownWindow（#121）：黑洞（网络分区）下 N 个租约
+// 原本会串行阻塞到 N×ReadTimeout，把 Start 退出路径挂死。限时是真实墙钟
+// 约束（go-redis 默认丢弃调用方 ctx deadline，裸 WithTimeout 是虚构的），套
 // bestEffortRedisTimeout（select + 弃子 goroutine）实现。超窗放弃不破坏
 // 语义：租约仍在 processing 集里，由任意实例的 reapLoop 按到期时间兜底捡回。
 func (b *RedisBackend) requeueLeasesOnShutdown() {
 	_ = bestEffortRedisTimeout("requeue_leases_shutdown", requeueShutdownWindow, func(ctx context.Context) error {
+		b.requeueOwnedLeases(ctx)
 		b.reapExpiredLeases(ctx)
 		return nil
 	})
+}
+
+// requeueOwnedLeases 主动回投本实例持有、尚未到期的在途租约（#456）。
+//
+// 只回投本进程 claim 成功且未到终态的 member（ownedLeases 记录），不扫全表
+// ⇒ 不碰其他实例的在途租约（既有「只回投自己持有/未完成」安全性不变）。
+// 脚本内 ZSCORE 复核 score ≤ 本实例最后写入的 deadline：租约已被回扫摘走
+// （score 缺失）或已被其他实例重新 claim/续租（score 更大）时不回投，避免
+// 误摘他人活跃租约。已到期租约（deadline ≤ now）不在此回投，维持既有到期
+// 回扫语义（由随后 reapExpiredLeases 推进 retry_count / 进死信）。
+func (b *RedisBackend) requeueOwnedLeases(ctx context.Context) {
+	owned := b.snapshotOwnedLeases()
+	if len(owned) == 0 {
+		return
+	}
+	now := b.now().Unix()
+	for member, deadline := range owned {
+		if deadline <= now {
+			// 已到期：交给紧随其后的 reapExpiredLeases 按到期语义处理
+			// （retry_count 推进 / 耗尽进死信，#444/#189 口径不变）。
+			continue
+		}
+		task := b.parseTask(member)
+		if task == nil {
+			// 毒丸不入持有记录；防御性跳过，租约由到期回扫止损（#175）。
+			continue
+		}
+		requeued, err := shutdownRequeueLeaseScript.Run(ctx, b.client,
+			[]string{b.taskKey(task.ID), b.processingKey()},
+			task.EndTime, member, member, deadline).Int()
+		if err != nil {
+			log.Error("shutdown requeue owned lease failed, lease kept for expiry fallback",
+				"taskID", task.ID, logx.ErrKey, err)
+			continue
+		}
+		b.untrackLease(member)
+		if requeued > 0 {
+			log.Info("requeued in-flight lease on shutdown", "taskID", task.ID)
+		}
+	}
 }
 
 // reapLoop 周期回扫过期租约。

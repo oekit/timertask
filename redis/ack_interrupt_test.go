@@ -11,14 +11,15 @@ import (
 	goredis "github.com/redis/go-redis/v9"
 )
 
-// TestAtLeastOnce_InterruptDuringRetry_KeepsLease 验证「重试窗口内被中断」时
-// 租约不被释放——任务已从分片 ZSet claim 走，租约是它唯一的去处：
-// 释放了它，任务就落到「哪都不是」的地方（不在分片 ZSet、不在 processing、
-// 不在死信 ZSet），回扫租约也捞不回来 ⇒ at-least-once 承诺失效、任务永久丢失。
+// TestAtLeastOnce_InterruptDuringRetry_TaskTraceableAfterShutdown 验证「重试
+// 窗口内被中断」时任务不被释放/丢失——任务已从分片 ZSet claim 走，中断路径
+// 不得 Ack 掉租约；它必须始终留在可追踪的位置：租约仍在 processing（等到期
+// 回扫），或（#456 停机主动回投后）已回到分片 ZSet。任务绝不能「哪都不是」
+// （不在分片 ZSet、不在 processing、不在死信 ZSet）⇒ 永久丢失。
 //
 // 修复前：defer 里的 Ack 在**每条**返回路径上都执行（含重试窗口内的
 // ctx.Done / stopChan 中断），与同处注释「仅 handler 仍在重试窗口内不 Ack」矛盾。
-func TestAtLeastOnce_InterruptDuringRetry_KeepsLease(t *testing.T) {
+func TestAtLeastOnce_InterruptDuringRetry_TaskTraceableAfterShutdown(t *testing.T) {
 	mr := miniredis.RunT(t)
 	client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
@@ -66,8 +67,18 @@ func TestAtLeastOnce_InterruptDuringRetry_KeepsLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if leased == 0 {
-		t.Fatalf("租约被释放了：重试窗口内被中断的任务既不在分片 ZSet 也不在 processing（zcard=%d）⇒ 任务永久丢失，at-least-once 失效", leased)
+	if leased != 0 {
+		// 租约仍在 processing：任务可追踪，由到期回扫捡回。
+		return
+	}
+	// #456：停机主动回投本实例在途租约后租约集清空、任务回到分片 ZSet。
+	// 不变量不变：任务绝不能「哪都不是」（永久丢失）——租约为空时必须已在分片。
+	pending, err := b.PendingCount(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pending != 1 {
+		t.Fatalf("租约被释放且任务未回投分片（processing=0 pending=%d）⇒ 任务永久丢失，at-least-once 失效", pending)
 	}
 }
 
