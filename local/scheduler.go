@@ -90,7 +90,8 @@ type Config struct {
 	Concurrency int
 	// CatchUp 错过触发点的补偿策略，零值取 CatchUpSkip。
 	CatchUp CatchUpPolicy
-	// Clock 时钟注入，nil 取 SystemClock{}；测试可注入 FakeClock。
+	// Clock 时钟注入，nil（含 typed-nil，如 (*FakeClock)(nil)）取
+	// SystemClock{}；测试可注入 FakeClock。
 	Clock Clock
 	// Logger 日志器，nil 取 slog.Default()。
 	Logger *slog.Logger
@@ -158,7 +159,7 @@ func New(cfg Config) (*Scheduler, error) {
 	if cfg.MaxCatchUp <= 0 {
 		cfg.MaxCatchUp = defaultMaxCatchUp
 	}
-	if cfg.Clock == nil {
+	if isNilClock(cfg.Clock) {
 		cfg.Clock = SystemClock{}
 	}
 	if cfg.Logger == nil {

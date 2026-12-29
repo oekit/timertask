@@ -1,6 +1,7 @@
 package local
 
 import (
+	"reflect"
 	"time"
 
 	"github.com/oekit/pkg/timex"
@@ -37,6 +38,22 @@ type FakeClock = clocktest.FakeClock
 // NewFakeClock 创建以 t 为当前时间的假时钟。
 func NewFakeClock(t time.Time) *FakeClock {
 	return clocktest.NewFakeClock(t)
+}
+
+// isNilClock 判定时钟是否为 nil（含 typed-nil）：接口恒等判定（c == nil）只挡
+// 无类型 nil，(*FakeClock)(nil) 装箱进 Clock 后恒为非 nil，回退被绕过并在
+// 首次取时点（如 checkSatisfiable 的 clock.Now()）裸 nil-deref panic（#460）。
+// 可 nil 的底层种类按 reflect.IsNil 同判（口径对齐同族先例 httpx isNilInterface）。
+func isNilClock(c Clock) bool {
+	if c == nil {
+		return true
+	}
+	rv := reflect.ValueOf(c)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	}
+	return false
 }
 
 // ---- cron 调度器消费的接口窄化 ----
