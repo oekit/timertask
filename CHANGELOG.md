@@ -1,3 +1,15 @@
+## [redis/v0.5.7] — 2026-12-29
+
+- fix(redis): 优雅停机主动回投本实例在途租约，不再等满 visibilityTimeout（#456）
+
+关联问题单：timertask#456。
+
+## [v0.6.9] — 2026-12-29
+
+- fix(redis): 优雅停机主动回投本实例在途租约，不再等满 visibilityTimeout（#456）
+
+关联问题单：timertask#456。
+
 ## [redis/v0.5.6] — 2026-12-28
 
 - fix: 全包公开 ctx 入口对 nil ctx 兜底归一 Background（#450）
