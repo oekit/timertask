@@ -1,3 +1,9 @@
+## [v0.6.10] — 2026-12-30
+
+- Clock 回退漏 typed-nil：WithClock/NewLocalMutex/Config.Clock 对 (*FakeClock)(nil) 回退 SystemClock（#460）
+
+关联问题单：timertask#460。
+
 ## [redis/v0.5.7] — 2026-12-29
 
 - fix(redis): 优雅停机主动回投本实例在途租约，不再等满 visibilityTimeout（#456）
