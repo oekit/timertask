@@ -1,3 +1,15 @@
+## [redis/v0.5.8] — 2026-12-31
+
+- 租约回扫耗尽与毒丸进死信补清 trace hash 字段（#468）
+
+关联问题单：timertask#468。
+
+## [v0.6.11] — 2026-12-31
+
+- 租约回扫耗尽与毒丸进死信补清 trace hash 字段（#468）
+
+关联问题单：timertask#468。
+
 ## [v0.6.10] — 2026-12-30
 
 - Clock 回退漏 typed-nil：WithClock/NewLocalMutex/Config.Clock 对 (*FakeClock)(nil) 回退 SystemClock（#460）
