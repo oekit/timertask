@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -163,6 +164,74 @@ func TestReapLoop_ExitDoesNotRescanShutdown(t *testing.T) {
 	got, err := b.client.HGet(ctx, b.retryCountKey(), b.retryCountField(task)).Int64()
 	if err != nil || got != 1 {
 		t.Fatalf("retry_count after shutdown rescan = %d err=%v, want 1", got, err)
+	}
+}
+
+// TestReapExpiredLeases_DeadLetterCleansTrace 回归 timertask#468：启用 trace
+// 透传（WithTraceExtractor）后，租约到期重试耗尽进死信是终态——reaper 的
+// 耗尽分支必须与 worker 侧死信（deadLetterTaskAck→deadLetterAck→hdelTrace）
+// 同口径清掉 {timertask.<buz>}.trace 字段；否则任务不再被 claim、Remove 只扫
+// 分片，该字段永久残留（无 TTL 的 hash 无界增长）。
+func TestReapExpiredLeases_DeadLetterCleansTrace(t *testing.T) {
+	const traceID = "trace-reap-dead-0001"
+	b := newReliableBackend(t, 30*time.Second, func(context.Context, *timertask.Task) error { return nil },
+		timertask.WithRetry(0, 0),
+		timertask.WithTraceExtractor(func(context.Context) string { return traceID }),
+	)
+	ctx := context.Background()
+	task := &timertask.Task{ID: "reap-dead-trace", EndTime: time.Now().Unix() - 10, MaxRetry: 0}
+	if err := b.Send(ctx, task); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	member := seedExpiredLease(t, b, task)
+	if ok, err := b.client.HExists(ctx, b.traceKey(), member).Result(); err != nil || !ok {
+		t.Fatalf("Send 后 trace hash 字段应存在：exists=%v err=%v", ok, err)
+	}
+
+	b.reapExpiredLeases(ctx)
+
+	deadMembers, err := b.client.ZRange(ctx, fmt.Sprintf(deadLetterKey, b.buzType), 0, -1).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deadMembers) != 1 {
+		t.Fatalf("死信条目数 = %d, want 1（耗尽路径应执行）", len(deadMembers))
+	}
+	if ok, err := b.client.HExists(ctx, b.traceKey(), member).Result(); err != nil || ok {
+		t.Fatalf("reap 耗尽进死信后 trace hash 字段残留：exists=%v err=%v（终态须清，与 deadLetterAck 同口径）", ok, err)
+	}
+}
+
+// TestReapPoisonLease_CleansTrace 回归 timertask#468 同类面：毒丸租约到期
+// 回扫（reapPoisonLease）同样进死信终态——若该 member 在 trace hash 里有
+// 残留字段（如 schema 演进后旧 member 解析失败），成功后须一并清掉。
+func TestReapPoisonLease_CleansTrace(t *testing.T) {
+	b := newReliableBackend(t, 30*time.Second, func(context.Context, *timertask.Task) error { return nil },
+		timertask.WithTraceExtractor(func(context.Context) string { return "trace-poison" }),
+	)
+	ctx := context.Background()
+	poison := `{"task_id":"poison-trace","truncated`
+	if err := b.client.HSet(ctx, b.traceKey(), poison, "trace-poison").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.client.ZAdd(ctx, b.processingKey(), goredis.Z{
+		Score:  float64(time.Now().Unix() - 100),
+		Member: poison,
+	}).Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	b.reapExpiredLeases(ctx)
+
+	deadMembers, err := b.client.ZRange(ctx, fmt.Sprintf(deadLetterKey, b.buzType), 0, -1).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deadMembers) != 1 || deadMembers[0] != poison {
+		t.Fatalf("死信 ZSet = %v, want [%q]（毒丸应原样进死信）", deadMembers, poison)
+	}
+	if ok, err := b.client.HExists(ctx, b.traceKey(), poison).Result(); err != nil || ok {
+		t.Fatalf("毒丸租约进死信后 trace hash 字段残留：exists=%v err=%v", ok, err)
 	}
 }
 

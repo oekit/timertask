@@ -375,6 +375,10 @@ func (b *RedisBackend) renewLoop(ctx context.Context, member string, stop <-chan
 // 每条任务的处理收敛为单个 Lua 原子脚本（reapLeaseScript /
 // reapPoisonLeaseScript）：过期复核、计数推进、回投/死信与摘租约同脚本
 // 完成，多实例并发回扫或停机双入口下计数只 +1、死信不重复、回投不残留租约。
+//
+// 终态收口（#468）：耗尽进死信与毒丸进死信后同步清 trace hash 字段（与
+// worker 侧 deadLetterAck 同口径）——终态任务不再被 claim、Remove 只扫分片，
+// 不在此清理则 trace 字段无 TTL 永久残留。
 func (b *RedisBackend) reapExpiredLeases(ctx context.Context) {
 	now := b.now().Unix() // #152：过期判定走注入时钟
 	pkey := b.processingKey()
@@ -401,6 +405,9 @@ func (b *RedisBackend) reapExpiredLeases(ctx context.Context) {
 					"member", member, logx.ErrKey, err)
 			} else {
 				b.untrackLease(member)
+				// #468：毒丸进死信同为终态——与 deadLetterAck 同口径清 trace
+				// hash 字段（若存在残留），避免孤儿字段永久滞留。
+				b.hdelTrace(ctx, member)
 			}
 			continue
 		}
@@ -465,6 +472,10 @@ func (b *RedisBackend) reapExpiredLeases(ctx context.Context) {
 				log.Warn("lease expired, task requeued", "taskID", task.ID, "retryCount", task.RetryCount)
 			case 2:
 				b.untrackLease(member)
+				// #468：耗尽进死信是终态（任务不再被 claim、Remove 只扫分片）——
+				// 与 worker 侧死信 deadLetterAck 同口径清 trace hash 字段，
+				// 避免启用 trace 透传后该 hash 字段无界残留。
+				b.hdelTrace(ctx, member)
 				task.RetryCount = int(count)
 				// 判定「重试次数耗尽」**不能**再加 `task.MaxRetry > 0` 的守卫：
 				// MaxRetry<=0 时该守卫会让本分支永远不可达 ⇒ 租约到期后任务被
