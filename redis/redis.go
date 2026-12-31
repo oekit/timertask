@@ -1044,7 +1044,9 @@ func (b *RedisBackend) restoreTrace(ctx context.Context, task *timertask.Task, m
 	task.TraceID = trace
 }
 
-// hdelTrace 清理 trace hash 字段（任务终态/撤销收口，避免孤儿字段堆积）。
+// hdelTrace 清理 trace hash 字段（任务终态/撤销收口，避免孤儿字段堆积）：
+// 收口点 = ackTask / deadLetterAck / reaper 耗尽与毒丸分支（#468）/ Remove /
+// at-most-once 终态。
 func (b *RedisBackend) hdelTrace(ctx context.Context, member string) {
 	if !b.traceExternalized() {
 		return
