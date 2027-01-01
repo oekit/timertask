@@ -2,6 +2,10 @@
 
 由 oekit/timertask v0.2.0 拆分而来（Redis 形态独立成模块）。
 
+## [v0.5.9] — 2027-01-01
+
+- 随本次 train 一并发布（只发嵌套模块，父模块本次不发版）
+
 ## [v0.5.8] — 2026-12-31
 
 - 跟随 timertask v0.6.11 发版（release_train 嵌套 train）（timertask#468）
