@@ -1,5 +1,8 @@
 # timertask
 
+
+> ⚠️ **本仓已冻结（v0.6.11）**：timertask 已并回 `oekit/concurrency`，作为 `github.com/oekit/concurrency/timertask` 子包；Redis 后端嵌套模块迁为 `github.com/oekit/concurrency/timertask/redis`（2027-01-02，concurrency#608；concurrency v0.56.0 / timertask/redis v0.1.0 起）。本仓不再接收功能变更与发版；新代码请改用 `github.com/oekit/concurrency/timertask`（API 与行为逐字不变）。
+
 > 分片定时任务——秒级延时/跨实例 Redis 后端 + cron 周期调度
 
 > 🌐 项目主页：**https://oekit.github.io/** · 名称由来：**O**pen **E**asy **Kit**（开源 · 易用 · 工具集合）
