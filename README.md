@@ -1,7 +1,21 @@
 # timertask
 
 
-> ⚠️ **本仓已冻结（v0.6.11）**：timertask 已并回 `oekit/concurrency`，作为 `github.com/oekit/concurrency/timertask` 子包；Redis 后端嵌套模块迁为 `github.com/oekit/concurrency/timertask/redis`（2027-01-02，concurrency#608；concurrency v0.56.0 / timertask/redis v0.1.0 起）。本仓不再接收功能变更与发版；新代码请改用 `github.com/oekit/concurrency/timertask`（API 与行为逐字不变）。
+> ## 🚫 已废弃（DEPRECATED）
+>
+> **本仓库已废弃并只读归档（冻结在 v0.6.11），不再接收功能更新、修复或发版。**
+>
+> **已迁移至：`github.com/oekit/concurrency/timertask`**——`oekit/concurrency` 模块的 `timertask` 子包（concurrency **v0.56.0** 起）；Redis 后端嵌套模块同步迁为 **`github.com/oekit/concurrency/timertask/redis`**（嵌套 tag `timertask/redis/v0.1.0` 起）。API 与行为逐字不变，仅 import 前缀变化。
+>
+> | 项目 | 旧路径（本仓 · 已冻结） | 新路径（请使用） |
+> |---|---|---|
+> | import（根包 / local） | `github.com/oekit/timertask`（`/local`） | `github.com/oekit/concurrency/timertask`（`/local`） |
+> | import（Redis 后端） | `github.com/oekit/timertask/redis`（旧嵌套 tag 冻结在 v0.5.9） | `github.com/oekit/concurrency/timertask/redis` |
+> | module | `github.com/oekit/timertask`（v0.6.11，不再发版） | `github.com/oekit/concurrency`（≥ v0.56.0） |
+>
+> - go.mod 迁移：删掉 `github.com/oekit/timertask` 与 `github.com/oekit/timertask/redis` require，把 `github.com/oekit/concurrency` 抬到 `v0.56.0`+，改 import 前缀 `github.com/oekit/timertask` → `github.com/oekit/concurrency/timertask`（Redis 形态 → `github.com/oekit/concurrency/timertask/redis`）
+> - 完整路径映射与迁移说明：https://oekit.github.io/guide/migration.html
+> - 变更来源：https://github.com/oekit/concurrency/issues/608
 
 > 分片定时任务——秒级延时/跨实例 Redis 后端 + cron 周期调度
 
@@ -10,10 +24,12 @@
 
 ## 安装
 
+> ⚠️ 本仓已废弃：请使用新位置（import `github.com/oekit/concurrency/timertask`）。
+
 ```bash
-go get github.com/oekit/timertask@v0.6.11
+go get github.com/oekit/concurrency@latest
 # 需要 Redis 形态（嵌套模块，按需引入）：
-go get github.com/oekit/timertask/redis@v0.5.9
+go get github.com/oekit/concurrency/timertask/redis@latest
 ```
 
 ## 这个仓库做什么
